@@ -40,15 +40,20 @@ then:
 
 ```bash
 mkdir -p data/nuscenes && tar -xzf ~/Downloads/v1.0-mini.tgz -C data/nuscenes
-ls data/nuscenes          # maps  samples  sweeps  v1.0-mini
+ls data/nuscenes
 ```
+
+The listing should show `maps`, `samples`, `sweeps` and `v1.0-mini`.
 
 ## Checking the projection
 
+The first command checks the first keyframe of the first scene, the second a night scene, and
+the third projects at VGGT's input resolution:
+
 ```bash
-python scripts/check_projection.py                        # first keyframe of the first scene
-python scripts/check_projection.py --scene scene-1077     # night
-python scripts/check_projection.py --size 518 294         # at VGGT's input resolution
+python scripts/check_projection.py
+python scripts/check_projection.py --scene scene-1077
+python scripts/check_projection.py --size 518 294
 ```
 
 It prints per-camera point counts and depth ranges and writes a 2×3 overlay to
