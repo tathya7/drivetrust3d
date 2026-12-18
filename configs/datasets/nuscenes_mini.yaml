@@ -1,0 +1,7 @@
+# nuScenes v1.0-mini: 10 scenes, used for prototyping on the Mac.
+name: nuscenes
+version: v1.0-mini
+dataroot: data/nuscenes        # relative to the repo root; holds v1.0-mini/, samples/, sweeps/
+cameras: [CAM_FRONT_LEFT, CAM_FRONT, CAM_FRONT_RIGHT, CAM_BACK_LEFT, CAM_BACK, CAM_BACK_RIGHT]
+lidar: LIDAR_TOP
+min_depth: 1.0                 # metres; drops returns from the ego car itself
