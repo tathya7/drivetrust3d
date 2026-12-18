@@ -5,8 +5,53 @@ and camera poses in one pass, but their confidence can't be trusted on driving d
 DriveTrust3D is an open benchmark and a plug-in uncertainty module that tell a driving stack
 which pixels, poses and views to trust, checked against LiDAR on Waymo and nuScenes.
 
-> Status: week 1. Data loading and LiDAR ground truth for nuScenes are in place; backbones,
-> metrics and results come next.
+> Status: week 1. First results on nuScenes-mini below; Waymo, more backbones and the
+> uncertainty module come next.
+
+## First results: VGGT on nuScenes-mini
+
+VGGT-1B, frozen, on 85 clips of one keyframe × 6 cameras (510 images, 1.8M LiDAR pixels with
+depth in 1–80 m). Depth is aligned to LiDAR in three ways, from most to least lenient:
+
+| Alignment | AbsRel ↓ | δ<1.25 ↑ |
+|---|---:|---:|
+| scale and shift per image | 0.140 | 0.829 |
+| one scale per image | 0.159 | 0.810 |
+| one scale per clip, shared by all six cameras | 0.200 | 0.719 |
+
+The usual per-image protocol hides a 43% rise in error that a driving stack would see, since a
+stack cannot refit each camera to LiDAR.
+
+**Does VGGT's confidence track its error?** Pixels binned by VGGT's own depth confidence, with
+one scale per clip:
+
+![Mean depth error per VGGT confidence percentile, split by moving objects, camera and lighting](docs/figures/confidence_vs_error_clip_scale.png)
+
+- **Confidently wrong on the wide-angle back camera.** CAM_BACK has a wider lens than the other
+  five cameras (focal length 262 vs about 410 px at VGGT's input size). VGGT overestimates its
+  focal length by 28% and its depth by 32% relative to the other cameras (medians over 85 clips).
+  From the 30th confidence percentile up, CAM_BACK's error stays near 0.3 however confident VGGT
+  is, against 0.08 for the other cameras' most confident pixels.
+- **Moving objects get lower confidence, but not low enough.** Only 4% of their pixels are in
+  VGGT's top 20% for confidence (21% for background), yet at the same confidence their error is
+  higher than background in every bin, from 15% more to 2.2× as much.
+- **Night is mostly handled.** VGGT lowers its confidence at night (5% of night pixels in its top
+  20%, against 26% by day). At the same confidence, night pixels are slightly worse than day in
+  the two least confident bins and better above them.
+- **28% of LiDAR pixels**, mostly nearby road, sit exactly at the confidence floor of 1.0, so the
+  confidence cannot rank them at all.
+
+Caveats: 10 scenes (3 at night) from nuScenes-mini; moving-object labels come from annotated 3D
+boxes; each clip covers one moment, without temporal context; the CAM_BACK effect appears only
+when cameras share one scale.
+
+Reproduce (after the setup and data steps below):
+
+```bash
+python scripts/extract_features.py --config configs/experiments/vggt_nuscenes_mini.yaml
+python scripts/run_benchmark.py --config configs/experiments/vggt_nuscenes_mini.yaml
+python scripts/plot_confidence.py --config configs/experiments/vggt_nuscenes_mini.yaml
+```
 
 ## Setup
 
@@ -100,6 +145,7 @@ drivetrust3d/
   corrupt/      stress tests: outlier view, dropped camera, noise, blur
   eval/         alignment, error and uncertainty metrics, slicing, reports
 scripts/        command-line entry points
+docs/figures/   figures shown in this README
 notebooks/      Kaggle runners for GPU jobs
 demo/           Gradio app for the Hugging Face Space
 tests/          unit tests on a synthetic nuScenes fixture
