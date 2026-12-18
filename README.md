@@ -159,3 +159,9 @@ backbones never train.
 - Quaternions are `[w, x, y, z]`; a transform `a_to_b` maps points in frame `a` to frame `b`.
 - Depth is camera-frame z (along the optical axis), not the range to the point.
 - Pixel centres are at integer coordinates (OpenCV convention).
+
+## License
+
+Code: MIT (see `LICENSE`). The VGGT-1B weights are CC-BY-NC-4.0 and are downloaded separately;
+nuScenes, Waymo and Argoverse data are under their own research-only terms and are never
+included in this repository.
