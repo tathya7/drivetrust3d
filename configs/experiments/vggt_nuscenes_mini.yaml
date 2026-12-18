@@ -9,3 +9,6 @@ clips:
   stride: 1         # keyframes between steps (nuScenes keyframes are 2 Hz)
   clip_stride: 5    # keyframes between clip starts; 5 gives about 8 clips per 20 s scene
 cache_root: cache
+eval:
+  min_depth: 1.0    # metres; LiDAR returns closer than this are ignored
+  max_depth: 80.0   # metres; the usual cap for driving depth benchmarks
