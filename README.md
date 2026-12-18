@@ -27,11 +27,11 @@ stack cannot refit each camera to LiDAR.
 **Does VGGT's confidence track its error?** Pixels binned by VGGT's own depth confidence, with
 one scale per clip. Trainval part 1:
 
-![Mean depth error per VGGT confidence percentile on nuScenes trainval part 1, split by moving objects and camera](docs/figures/confidence_vs_error_clip_scale_trainval01.png)
+![Mean depth error per VGGT confidence percentile on nuScenes trainval part 1, split by moving objects, camera and LiDAR distance](docs/figures/confidence_vs_error_clip_scale_trainval01.png)
 
 nuScenes-mini, which adds night:
 
-![Mean depth error per VGGT confidence percentile on nuScenes-mini, split by moving objects, camera and lighting](docs/figures/confidence_vs_error_clip_scale.png)
+![Mean depth error per VGGT confidence percentile on nuScenes-mini, split by moving objects, camera, lighting and LiDAR distance](docs/figures/confidence_vs_error_clip_scale.png)
 
 - **Confidently wrong on the wide-angle back camera.** CAM_BACK has a wider lens than the other
   five cameras (focal length 262 vs about 410 px at VGGT's input size). VGGT predicts its focal
@@ -50,6 +50,21 @@ nuScenes-mini, which adds night:
 - **25–28% of LiDAR pixels**, mostly nearby road, sit exactly at the confidence floor of 1.0, so the
   confidence cannot rank them at all.
 
+**Is the confidence usable as an uncertainty?** Standard uncertainty metrics, one scale per clip,
+on trainval part 1 (mini in brackets); definitions are in `drivetrust3d/eval/uncertainty.py`:
+
+- **A weak failure detector.** 27% of pixels are off by a factor of 1.25 or more. VGGT's confidence
+  separates them from good pixels with AUROC 0.57 (0.60), where 0.5 is chance, and discarding the
+  least confident pixels first achieves 29% (34%) of the best possible improvement. With a scale and
+  shift fitted per image, AUROC is still only 0.60.
+- **Calibrated on average, not where it matters.** Confidence mapped to intervals on half the scenes
+  covers exactly 90% of LiDAR depths on the other half, but only 83% (85%) on moving objects and
+  68% (67%) beyond 40 m. On CAM_BACK, the interval claiming 50% contains 16% of LiDAR depths.
+- **No sharper than ignoring it.** These intervals are on average no narrower than one interval
+  shared by every pixel (mean factor ×1.53 against ×1.49), which uses no confidence at all.
+
+![Coverage of intervals derived from VGGT's confidence against their claimed level, per slice, on nuScenes trainval part 1](docs/figures/calibration_clip_scale_trainval01.png)
+
 Caveats: one camera rig (nuScenes); night rests on 3 mini scenes; moving-object labels come from
 annotated 3D boxes; each clip covers one moment, without temporal context; the CAM_BACK effect
 appears only when cameras share one scale. LiDAR depth is ambiguous on see-through surfaces: in
@@ -64,6 +79,7 @@ the data section):
 python scripts/extract_features.py --config configs/experiments/vggt_nuscenes_mini.yaml
 python scripts/run_benchmark.py --config configs/experiments/vggt_nuscenes_mini.yaml
 python scripts/plot_confidence.py --config configs/experiments/vggt_nuscenes_mini.yaml
+python scripts/eval_uncertainty.py --config configs/experiments/vggt_nuscenes_mini.yaml
 ```
 
 ## Setup

@@ -11,14 +11,13 @@ same error for the same confidence in every group.
 VGGT's confidence is 1 + exp(x), and on nuScenes about 28% of LiDAR pixels sit exactly at the
 floor of 1.0. Equal-count bins cannot split a tie, so tied pixels share one bin and each bin is
 drawn at the middle of the percentile range it covers. Writes, next to the inputs:
-  confidence_vs_error_<alignment>.png   error per confidence decile: motion, camera, lighting
+  confidence_vs_error_<alignment>.png   error per confidence decile: motion, camera, lighting, distance
   confidence_<alignment>.md             the same numbers as tables
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
 import sys
 from pathlib import Path
 
@@ -28,21 +27,13 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from drivetrust3d.eval.depth import ALIGNMENTS, MIN_ALIGNED_DEPTH  # noqa: E402
-from drivetrust3d.gt.motion import BACKGROUND, MOVING_OBJECT, STATIC_OBJECT  # noqa: E402
+from drivetrust3d.eval.benchmark_pixels import load_benchmark_pixels, slice_panels  # noqa: E402
+from drivetrust3d.eval.depth import ALIGNMENTS  # noqa: E402
+from drivetrust3d.eval.plot_style import ALIGNMENT_LABEL, RC, TEXT, TEXT_2, group_colors, style_axes  # noqa: E402
+from drivetrust3d.eval.uncertainty import assign_bins, confidence_bin_edges  # noqa: E402
 
 N_BINS = 10
 MIN_PIXELS_PER_BIN = 200  # bins with fewer pixels are not drawn
-
-# Reference palette, first three categorical slots (validated together); text and grid inks.
-BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
-TEXT, TEXT_2, GRID = "#191919", "#666666", "#e6e6e6"
-
-ALIGNMENT_LABEL = {
-    "frame_scale_shift": "scale and shift fitted per image",
-    "frame_scale": "one scale per image",
-    "clip_scale": "one scale per clip, shared by all six cameras",
-}
 
 
 def spearman(x: np.ndarray, y: np.ndarray) -> float:
@@ -63,55 +54,22 @@ def main() -> None:
     ds_path = Path(yaml.safe_load(exp_path.read_text())["dataset"])
     ds = yaml.safe_load((ds_path if ds_path.is_absolute() else REPO_ROOT / ds_path).read_text())
     data_label = f"nuScenes {ds['version']}"
-    px = np.load(bench / "pixels.npz")
-    frames = list(csv.DictReader(open(bench / "frames.csv")))
     a = args.alignment
 
-    scale = np.array([float(f[f"{a}/scale"]) for f in frames])
-    shift = np.array([float(f[f"{a}/shift"]) for f in frames])
-    channel = np.array([f["channel"] for f in frames])
-    night = np.array([f["night"] == "True" for f in frames])
-
-    fid = px["frame_id"]
-    gt = px["gt"].astype(np.float64)
-    aligned = np.maximum(scale[fid] * px["pred"] + shift[fid], MIN_ALIGNED_DEPTH)
-    err = np.abs(aligned - gt) / gt  # per-pixel AbsRel
-    conf = px["conf"]
-    edges = np.unique(np.quantile(conf, np.linspace(0, 1, N_BINS + 1)))
-    bin_of = np.searchsorted(edges[1:-1], conf, side="right")  # ties stay in one bin
-    n_bins = len(edges) - 1
+    px = load_benchmark_pixels(bench, a)
+    err = np.abs(px.aligned - px.gt) / px.gt  # per-pixel AbsRel
+    conf = px.conf
+    bin_of = assign_bins(conf, confidence_bin_edges(conf, N_BINS))  # ties stay in one bin
+    n_bins = int(bin_of.max()) + 1
     share = np.bincount(bin_of, minlength=n_bins) / len(conf)
     bin_mid = 100 * (np.cumsum(share) - share / 2)  # percentile at the middle of each bin
     top = conf >= np.quantile(conf, 0.8)
     floor_share = float((conf == conf.min()).mean())
-
-    motion = px["motion"]
-    is_back = channel[fid] == "CAM_BACK"
-    is_night = night[fid]
-    panels = [
-        ("Moving objects", [
-            ("background", motion == BACKGROUND, BLUE),
-            ("static objects", motion == STATIC_OBJECT, AQUA),
-            ("moving objects", motion == MOVING_OBJECT, ORANGE),
-        ]),
-        ("Wide-angle back camera", [
-            ("other 5 cameras", ~is_back, BLUE),
-            ("CAM_BACK", is_back, ORANGE),
-        ]),
-        ("Night", [
-            ("day", ~is_night, BLUE),
-            ("night", is_night, ORANGE),
-        ]),
-    ]
-
-    # A group with no pixels (e.g. no night scenes in this data) is dropped, and so is a panel
-    # left with fewer than two groups to compare.
-    panels = [(t, [g for g in gs if g[1].any()]) for t, gs in panels]
-    panels = [(t, gs) for t, gs in panels if len(gs) >= 2]
+    panels = slice_panels(px)
 
     stats = {}
     for _, groups in panels:
-        for name, mask, _ in groups:
+        for name, mask in groups:
             per_bin = []
             for b in range(n_bins):
                 k = mask & (bin_of == b)
@@ -126,10 +84,11 @@ def main() -> None:
                 "bins": per_bin,
             }
 
+    n_frames = len(px.frames)
     png = bench / f"confidence_vs_error_{a}.png"
-    draw(panels, stats, a, data_label, len(frames), len(err), bin_mid, floor_share, png)
+    draw(panels, stats, a, data_label, n_frames, len(err), bin_mid, floor_share, png)
     md = bench / f"confidence_{a}.md"
-    md.write_text(render_tables(panels, stats, a, len(frames), len(err), share, floor_share))
+    md.write_text(render_tables(panels, stats, a, n_frames, len(err), share, floor_share))
     print(md.read_text())
     print(f"Wrote {png}\nWrote {md}")
 
@@ -140,31 +99,28 @@ def draw(panels, stats, alignment, data_label, n_frames, n_pixels, bin_mid, floo
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    plt.rcParams.update({
-        "font.size": 10, "text.color": TEXT, "axes.labelcolor": TEXT_2, "xtick.color": TEXT_2,
-        "ytick.color": TEXT_2, "axes.edgecolor": GRID, "axes.titlecolor": TEXT,
-    })
-    fig, axes = plt.subplots(1, len(panels), figsize=(5 * len(panels), 4.9), sharey=True,
+    plt.rcParams.update(RC)
+    ncols = min(len(panels), 2)
+    nrows = -(-len(panels) // ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(5.4 * ncols, 4.2 * nrows + 0.5), sharey=True,
                              layout="constrained", squeeze=False)
-    axes = axes[0]
+    axes = axes.ravel()
     x = bin_mid
     for ax, (title, groups) in zip(axes, panels):
-        for name, _, color in groups:
+        for (name, _), color in zip(groups, group_colors(groups)):
             n, y = zip(*stats[name]["bins"])
             y = np.where(np.array(n) >= MIN_PIXELS_PER_BIN, y, np.nan)
             ax.plot(x, y, color=color, lw=2, marker="o", ms=6, mec="white", mew=1.5, label=name, zorder=3)
-        ax.set_title(title, loc="left", fontsize=11, fontweight="bold")
         ax.axvspan(0, 100 * floor_share, color="#f3f3f3", zorder=0, lw=0)
         ax.set_xlim(0, 100)
         ax.set_xticks([0, 20, 40, 60, 80, 100])
         ax.set_xlabel("VGGT confidence percentile (least → most confident)")
-        ax.grid(axis="y", color=GRID, lw=0.8)
-        ax.set_axisbelow(True)
-        for side in ("top", "right", "left"):
-            ax.spines[side].set_visible(False)
-        ax.tick_params(length=0)
+        style_axes(ax, title)
         ax.legend(frameon=False, loc="upper right", labelcolor=TEXT)
-    axes[0].set_ylabel("mean depth error (AbsRel)")
+    for ax in axes[len(panels):]:
+        ax.set_visible(False)
+    for ax in axes[::ncols]:
+        ax.set_ylabel("mean depth error (AbsRel)")
     axes[0].set_ylim(bottom=0)
     axes[0].text(100 * floor_share / 2, 0.01, "confidence\nat its floor", ha="center", va="bottom",
                  fontsize=8, color=TEXT_2, transform=axes[0].get_xaxis_transform())
@@ -193,7 +149,7 @@ def render_tables(panels, stats, alignment, n_frames, n_pixels, share, floor_sha
         "|---|---:|---:|---:|---:|---:|",
     ]
     for _, groups in panels:
-        for name, _, _ in groups:
+        for name, _ in groups:
             s = stats[name]
             lines.append(f"| {name} | {s['n']:,} | {s['abs_rel']:.3f} | {s['top20_share']:.1%} | "
                          f"{s['top20_abs_rel']:.3f} | {s['spearman']:.2f} |")
@@ -202,7 +158,7 @@ def render_tables(panels, stats, alignment, n_frames, n_pixels, share, floor_sha
               "| group | " + " | ".join(f"{lo:.0f}–{hi:.0f}" for lo, hi in zip(bounds[:-1], bounds[1:])) + " |",
               "|---|" + "---:|" * len(share)]
     for _, groups in panels:
-        for name, _, _ in groups:
+        for name, _ in groups:
             cells = [f"{e:.3f}" if n >= MIN_PIXELS_PER_BIN else "–" for n, e in stats[name]["bins"]]
             lines.append(f"| {name} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
