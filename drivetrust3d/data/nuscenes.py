@@ -33,7 +33,11 @@ CAMERA_CHANNELS = (
 )
 LIDAR_CHANNEL = "LIDAR_TOP"
 
-_TABLES = ("scene", "sample", "sample_data", "calibrated_sensor", "sensor", "ego_pose", "log")
+_TABLES = (
+    "scene", "sample", "sample_data", "calibrated_sensor", "sensor", "ego_pose", "log",
+    "sample_annotation", "instance", "category",
+)
+MAX_VELOCITY_TIME_GAP_S = 1.5  # as in nuscenes-devkit: no velocity across longer annotation gaps
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,24 @@ class LidarSweep:
 
 
 @dataclass(frozen=True)
+class Box3D:
+    """An annotated 3D box at a keyframe, in the global frame."""
+
+    token: str
+    instance_token: str
+    category: str  # e.g. "vehicle.car", "human.pedestrian.adult"
+    center: np.ndarray  # (3,) metres
+    size_wlh: np.ndarray  # (3,) width, length, height in metres
+    rotation: np.ndarray  # (4,) quaternion [w, x, y, z]; the box's x axis points along its length
+    velocity: np.ndarray  # (3,) m/s from neighbouring annotations; NaN if the object is seen only once
+
+    @property
+    def speed(self) -> float:
+        """Ground-plane speed in m/s (NaN if unknown)."""
+        return float(np.hypot(self.velocity[0], self.velocity[1]))
+
+
+@dataclass(frozen=True)
 class Sample:
     """A keyframe: six synchronised-ish camera images and the LiDAR sweep they belong to."""
 
@@ -131,6 +153,9 @@ class NuScenes:
                 self._keyframe_data.setdefault(sd["sample_token"], {})[channel] = sd["token"]
 
         self._scene_by_name = {s["name"]: s for s in self._t["scene"].values()}
+        self._annotations_by_sample: Dict[str, List[dict]] = {}
+        for ann in self._t["sample_annotation"].values():
+            self._annotations_by_sample.setdefault(ann["sample_token"], []).append(ann)
 
     # ---- scenes -------------------------------------------------------------------------
 
@@ -177,6 +202,37 @@ class NuScenes:
             cameras={c: self._camera_frame(data[c]) for c in CAMERA_CHANNELS},
             lidar=self._lidar_sweep(data[LIDAR_CHANNEL]),
         )
+
+    def annotations(self, sample_token: str) -> List[Box3D]:
+        """All annotated boxes of a keyframe (annotations exist only on keyframes)."""
+        return [self._box(a) for a in self._annotations_by_sample.get(sample_token, [])]
+
+    def _box(self, ann: dict) -> Box3D:
+        instance = self._t["instance"][ann["instance_token"]]
+        return Box3D(
+            token=ann["token"],
+            instance_token=ann["instance_token"],
+            category=self._t["category"][instance["category_token"]]["name"],
+            center=np.asarray(ann["translation"], dtype=np.float64),
+            size_wlh=np.asarray(ann["size"], dtype=np.float64),
+            rotation=np.asarray(ann["rotation"], dtype=np.float64),
+            velocity=self._box_velocity(ann),
+        )
+
+    def _box_velocity(self, ann: dict) -> np.ndarray:
+        """Velocity by finite difference over the previous and next annotation, as nuscenes-devkit does."""
+        anns = self._t["sample_annotation"]
+        has_prev, has_next = bool(ann["prev"]), bool(ann["next"])
+        if not (has_prev or has_next):
+            return np.full(3, np.nan)
+        first = anns[ann["prev"]] if has_prev else ann
+        last = anns[ann["next"]] if has_next else ann
+        dt = 1e-6 * (self._t["sample"][last["sample_token"]]["timestamp"]
+                     - self._t["sample"][first["sample_token"]]["timestamp"])
+        max_dt = MAX_VELOCITY_TIME_GAP_S * (2 if has_prev and has_next else 1)
+        if dt <= 0 or dt > max_dt:
+            return np.full(3, np.nan)
+        return (np.asarray(last["translation"]) - np.asarray(first["translation"])) / dt
 
     def _poses(self, sd: dict):
         cs = self._t["calibrated_sensor"][sd["calibrated_sensor_token"]]

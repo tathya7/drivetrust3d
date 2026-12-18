@@ -6,6 +6,8 @@ Layout of the fake rig (ego frame: x forward, y left, z up):
 - Images are 200x100 with f = 100 px, principal point (100, 50).
 - The car moves 1 m forward between the LiDAR and camera timestamps, so a point 20 m ahead
   of the LiDAR is 18 m in front of CAM_FRONT (19 m to the car, minus the 1 m camera offset).
+- Annotations: a car box around the point ahead in both keyframes, moving 10 m in 1 s with
+  the ego car; a pedestrian box around the point behind, annotated once (velocity unknown).
 """
 
 from __future__ import annotations
@@ -48,7 +50,12 @@ def _write_dataset(root: Path) -> None:
     from PIL import Image
 
     tables = {name: [] for name in
-              ("scene", "sample", "sample_data", "calibrated_sensor", "sensor", "ego_pose", "log")}
+              ("scene", "sample", "sample_data", "calibrated_sensor", "sensor", "ego_pose", "log",
+                   "sample_annotation", "instance", "category")}
+    tables["category"] += [{"token": "cat-car", "name": "vehicle.car"},
+                           {"token": "cat-ped", "name": "human.pedestrian.adult"}]
+    tables["instance"] += [{"token": "inst-car", "category_token": "cat-car"},
+                           {"token": "inst-ped", "category_token": "cat-ped"}]
     tables["log"].append({"token": "log0", "location": "fake-city"})
     tables["scene"].append({
         "token": "scene0", "name": "scene-0001", "description": "Night, rain, parked cars",
@@ -104,6 +111,18 @@ def _write_dataset(root: Path) -> None:
                 LIDAR_POINTS.tofile(path)
             else:
                 Image.new("RGB", (WIDTH, HEIGHT), (90, 90, 90)).save(path)
+        heading_q = rotation_to_quaternion(heading).tolist()
+        tables["sample_annotation"].append({
+            "token": f"ann-car-{sample_token}", "sample_token": sample_token, "instance_token": "inst-car",
+            "translation": (lidar_pos + heading @ [20.0, 0, 1.8]).tolist(), "size": [2.0, 4.0, 2.0],
+            "rotation": heading_q, "prev": "ann-car-s0" if i == 1 else "", "next": "ann-car-s1" if i == 0 else "",
+        })
+        if i == 0:
+            tables["sample_annotation"].append({
+                "token": "ann-ped-s0", "sample_token": sample_token, "instance_token": "inst-ped",
+                "translation": (lidar_pos + heading @ [-20.0, 0, 1.8]).tolist(), "size": [0.6, 0.6, 1.8],
+                "rotation": heading_q, "prev": "", "next": "",
+            })
         # A non-keyframe LiDAR sweep, which the keyframe index must ignore.
         tables["sample_data"].append({
             "token": f"sweep-{sample_token}", "sample_token": sample_token,

@@ -32,6 +32,7 @@ class ProjectedLidar:
     depth: np.ndarray  # (M,) camera-frame z in metres
     depth_map: np.ndarray  # (H, W) float32, nearest return per pixel, 0 where there is none
     point_index: np.ndarray  # (M,) index of each kept point in the input point array
+    index_map: np.ndarray  # (H, W) int64, input index of the point behind depth_map, -1 where none
 
     @property
     def coverage(self) -> float:
@@ -65,15 +66,25 @@ def project_points(
     return uv[inside], p[inside, 2], front[inside]
 
 
+def nearest_per_pixel(uv: np.ndarray, depth: np.ndarray, size: Size) -> Tuple[np.ndarray, np.ndarray]:
+    """For each occupied pixel, the nearest point: returns (flat pixel index, row into uv/depth)."""
+    width, _ = size
+    col = np.floor(uv[:, 0] + 0.5).astype(np.int64)
+    row = np.floor(uv[:, 1] + 0.5).astype(np.int64)
+    flat = row * width + col
+    order = np.lexsort((depth, flat))  # by pixel, then nearest first
+    _, first = np.unique(flat[order], return_index=True)
+    chosen = order[first]
+    return flat[chosen], chosen
+
+
 def rasterize_depth(uv: np.ndarray, depth: np.ndarray, size: Size) -> np.ndarray:
     """(H, W) float32 depth map keeping the nearest return per pixel; 0 means no return."""
     width, height = size
-    col = np.floor(uv[:, 0] + 0.5).astype(np.int64)
-    row = np.floor(uv[:, 1] + 0.5).astype(np.int64)
-    depth_map = np.full(height * width, np.inf)
-    np.minimum.at(depth_map, row * width + col, depth)
-    depth_map[np.isinf(depth_map)] = 0.0
-    return depth_map.reshape(height, width).astype(np.float32)
+    pix, chosen = nearest_per_pixel(uv, depth, size)
+    depth_map = np.zeros(height * width, dtype=np.float32)
+    depth_map[pix] = depth[chosen]
+    return depth_map.reshape(height, width)
 
 
 def project_lidar(
@@ -100,4 +111,13 @@ def project_lidar(
 
     points_cam = lidar_to_camera(points_lidar, lidar, camera)
     uv, depth, index = project_points(points_cam, K, size, min_depth=min_depth)
-    return ProjectedLidar(uv=uv, depth=depth, depth_map=rasterize_depth(uv, depth, size), point_index=index)
+    width, height = size
+    pix, chosen = nearest_per_pixel(uv, depth, size)
+    depth_map = np.zeros(height * width, dtype=np.float32)
+    depth_map[pix] = depth[chosen]
+    index_map = np.full(height * width, -1, dtype=np.int64)
+    index_map[pix] = index[chosen]
+    return ProjectedLidar(
+        uv=uv, depth=depth, depth_map=depth_map.reshape(height, width), point_index=index,
+        index_map=index_map.reshape(height, width),
+    )
