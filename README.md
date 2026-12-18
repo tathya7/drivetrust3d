@@ -8,44 +8,57 @@ which pixels, poses and views to trust, checked against LiDAR on Waymo and nuSce
 > Status: week 1. First results on nuScenes-mini below; Waymo, more backbones and the
 > uncertainty module come next.
 
-## First results: VGGT on nuScenes-mini
+## First results: VGGT on nuScenes
 
-VGGT-1B, frozen, on 85 clips of one keyframe × 6 cameras (510 images, 1.8M LiDAR pixels with
-depth in 1–80 m). Depth is aligned to LiDAR in three ways, from most to least lenient:
+VGGT-1B, frozen, on clips of one keyframe × 6 cameras, scored against LiDAR depth in 1–80 m. Two
+sets: nuScenes-mini (10 scenes, 3 at night; 85 clips, 510 images, 1.8M LiDAR pixels) and the 85
+scenes of nuScenes trainval part 1 (all daytime, 59 Singapore and 26 Boston; 683 clips, 4,098
+images, 15.0M pixels). Depth is aligned to LiDAR in three ways, from most to least lenient:
 
-| Alignment | AbsRel ↓ | δ<1.25 ↑ |
-|---|---:|---:|
-| scale and shift per image | 0.140 | 0.829 |
-| one scale per image | 0.159 | 0.810 |
-| one scale per clip, shared by all six cameras | 0.200 | 0.719 |
+| Alignment | mini AbsRel ↓ | mini δ<1.25 ↑ | trainval-01 AbsRel ↓ | trainval-01 δ<1.25 ↑ |
+|---|---:|---:|---:|---:|
+| scale and shift per image | 0.140 | 0.829 | 0.128 | 0.840 |
+| one scale per image | 0.159 | 0.810 | 0.166 | 0.826 |
+| one scale per clip, shared by all six cameras | 0.200 | 0.719 | 0.203 | 0.744 |
 
-The usual per-image protocol hides a 43% rise in error that a driving stack would see, since a
+The usual per-image protocol hides a 43–59% rise in error that a driving stack would see, since a
 stack cannot refit each camera to LiDAR.
 
 **Does VGGT's confidence track its error?** Pixels binned by VGGT's own depth confidence, with
-one scale per clip:
+one scale per clip. Trainval part 1:
 
-![Mean depth error per VGGT confidence percentile, split by moving objects, camera and lighting](docs/figures/confidence_vs_error_clip_scale.png)
+![Mean depth error per VGGT confidence percentile on nuScenes trainval part 1, split by moving objects and camera](docs/figures/confidence_vs_error_clip_scale_trainval01.png)
+
+nuScenes-mini, which adds night:
+
+![Mean depth error per VGGT confidence percentile on nuScenes-mini, split by moving objects, camera and lighting](docs/figures/confidence_vs_error_clip_scale.png)
 
 - **Confidently wrong on the wide-angle back camera.** CAM_BACK has a wider lens than the other
-  five cameras (focal length 262 vs about 410 px at VGGT's input size). VGGT overestimates its
-  focal length by 28% and its depth by 32% relative to the other cameras (medians over 85 clips).
-  From the 30th confidence percentile up, CAM_BACK's error stays near 0.3 however confident VGGT
-  is, against 0.08 for the other cameras' most confident pixels.
-- **Moving objects get lower confidence, but not low enough.** Only 4% of their pixels are in
-  VGGT's top 20% for confidence (21% for background), yet at the same confidence their error is
-  higher than background in every bin, from 15% more to 2.2× as much.
-- **Night is mostly handled.** VGGT lowers its confidence at night (5% of night pixels in its top
-  20%, against 26% by day). At the same confidence, night pixels are slightly worse than day in
-  the two least confident bins and better above them.
-- **28% of LiDAR pixels**, mostly nearby road, sit exactly at the confidence floor of 1.0, so the
+  five cameras (focal length 262 vs about 410 px at VGGT's input size). VGGT predicts its focal
+  length 28% too long (the other cameras are within 5%) and its depth 28–32% too far relative to
+  the other cameras (medians per clip; the same in Singapore and Boston). With one scale per
+  clip, CAM_BACK's AbsRel is 0.310 against 0.13–0.24 for the other cameras, and it is the worst
+  camera in 71% of clips. From the 40th confidence percentile up its error stays at 0.26–0.29
+  however confident VGGT is; its most confident fifth averages 0.27, against 0.10 for the other
+  cameras.
+- **Moving objects get lower confidence, but not low enough.** Only 4–6% of their pixels are in
+  VGGT's top 20% for confidence (about 21% for background), yet at the same confidence their error
+  is higher than background in every bin; in the top 20% it is 1.3× as high.
+- **Night is mostly handled** (mini only). VGGT lowers its confidence at night (5% of night pixels
+  in its top 20%, against 26% by day). At the same confidence, night pixels are slightly worse than
+  day in the two least confident bins and better above them.
+- **25–28% of LiDAR pixels**, mostly nearby road, sit exactly at the confidence floor of 1.0, so the
   confidence cannot rank them at all.
 
-Caveats: 10 scenes (3 at night) from nuScenes-mini; moving-object labels come from annotated 3D
-boxes; each clip covers one moment, without temporal context; the CAM_BACK effect appears only
-when cameras share one scale.
+Caveats: one camera rig (nuScenes); night rests on 3 mini scenes; moving-object labels come from
+annotated 3D boxes; each clip covers one moment, without temporal context; the CAM_BACK effect
+appears only when cameras share one scale. LiDAR depth is ambiguous on see-through surfaces: in
+Boston scenes 0096 and 0097 LiDAR hits a chain-link fence about 4 m away while VGGT sees the
+buildings behind it, which lifts the mean AbsRel of the two right cameras in Boston from a median
+of about 0.17 to 0.35–0.41.
 
-Reproduce (after the setup and data steps below):
+Reproduce (after the setup and data steps below; for part 1, use the trainval01 config and see
+the data section):
 
 ```bash
 python scripts/extract_features.py --config configs/experiments/vggt_nuscenes_mini.yaml
@@ -89,6 +102,20 @@ ls data/nuscenes
 ```
 
 The listing should show `maps`, `samples`, `sweeps` and `v1.0-mini`.
+
+**nuScenes trainval, part 1** (about 30 GB download): from the same page, download the
+*Metadata* archive and *File blob 1 of 10*, extract both into `data/nuscenes-trainval`, then
+build a small index of the scenes on disk. The full index needs about 10 GB of memory to load;
+the slim one is 88 MB and keeps keyframes only:
+
+```bash
+mkdir -p data/nuscenes-trainval
+tar -xzf ~/Downloads/v1.0-trainval_meta.tgz -C data/nuscenes-trainval
+tar -xzf ~/Downloads/v1.0-trainval01_blobs.tgz -C data/nuscenes-trainval
+python scripts/slim_nuscenes.py --dataroot data/nuscenes-trainval --out-version v1.0-trainval-part01
+```
+
+Rerun the last command after extracting more blobs; it picks up every complete scene.
 
 ## Checking the projection
 
