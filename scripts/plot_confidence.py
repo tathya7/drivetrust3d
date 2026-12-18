@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -58,6 +59,10 @@ def main() -> None:
     args = p.parse_args()
 
     bench = args.bench_dir or REPO_ROOT / "outputs/benchmark" / args.config.stem
+    exp_path = args.config if args.config.is_absolute() else REPO_ROOT / args.config
+    ds_path = Path(yaml.safe_load(exp_path.read_text())["dataset"])
+    ds = yaml.safe_load((ds_path if ds_path.is_absolute() else REPO_ROOT / ds_path).read_text())
+    data_label = f"nuScenes {ds['version']}"
     px = np.load(bench / "pixels.npz")
     frames = list(csv.DictReader(open(bench / "frames.csv")))
     a = args.alignment
@@ -122,14 +127,14 @@ def main() -> None:
             }
 
     png = bench / f"confidence_vs_error_{a}.png"
-    draw(panels, stats, a, len(frames), len(err), bin_mid, floor_share, png)
+    draw(panels, stats, a, data_label, len(frames), len(err), bin_mid, floor_share, png)
     md = bench / f"confidence_{a}.md"
     md.write_text(render_tables(panels, stats, a, len(frames), len(err), share, floor_share))
     print(md.read_text())
     print(f"Wrote {png}\nWrote {md}")
 
 
-def draw(panels, stats, alignment, n_frames, n_pixels, bin_mid, floor_share, out: Path) -> None:
+def draw(panels, stats, alignment, data_label, n_frames, n_pixels, bin_mid, floor_share, out: Path) -> None:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -139,7 +144,7 @@ def draw(panels, stats, alignment, n_frames, n_pixels, bin_mid, floor_share, out
         "font.size": 10, "text.color": TEXT, "axes.labelcolor": TEXT_2, "xtick.color": TEXT_2,
         "ytick.color": TEXT_2, "axes.edgecolor": GRID, "axes.titlecolor": TEXT,
     })
-    fig, axes = plt.subplots(1, len(panels), figsize=(5 * len(panels), 4.6), sharey=True,
+    fig, axes = plt.subplots(1, len(panels), figsize=(5 * len(panels), 4.9), sharey=True,
                              layout="constrained", squeeze=False)
     axes = axes[0]
     x = bin_mid
@@ -164,7 +169,7 @@ def draw(panels, stats, alignment, n_frames, n_pixels, bin_mid, floor_share, out
     axes[0].text(100 * floor_share / 2, 0.01, "confidence\nat its floor", ha="center", va="bottom",
                  fontsize=8, color=TEXT_2, transform=axes[0].get_xaxis_transform())
     fig.suptitle(
-        f"Does VGGT's confidence track its depth error?  nuScenes-mini, {n_frames} images, "
+        f"Does VGGT's confidence track its depth error?\n{data_label}, {n_frames} images, "
         f"{n_pixels / 1e6:.1f}M LiDAR pixels; alignment: {ALIGNMENT_LABEL[alignment]}",
         x=0.01, ha="left", fontsize=11, color=TEXT,
     )
