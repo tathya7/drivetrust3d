@@ -4,7 +4,7 @@ VGGT and similar models predict depth up to an unknown scale, so predictions are
 LiDAR before measuring error. How much freedom the alignment gets changes the answer, so three
 alignments are reported, from most to least lenient:
 
-- frame_scale_shift: scale and shift per image, fitted on relative error (the most freedom)
+- frame_scale_shift: scale and shift per image, fitted to minimise AbsRel (the most freedom)
 - frame_scale:       one median scale per image
 - clip_scale:        one median scale shared by every image in the clip, i.e. the whole camera
                      rig. This is the closest to what a driving stack gets: VGGT's cameras live
@@ -28,17 +28,34 @@ def fit_scale(pred: np.ndarray, gt: np.ndarray) -> float:
     return float(np.median(gt / pred))
 
 
-def fit_scale_shift(pred: np.ndarray, gt: np.ndarray) -> Tuple[float, float]:
-    """(s, t) minimising sum ((s * pred + t - gt) / gt)^2.
+def _abs_rel(pred: np.ndarray, gt: np.ndarray) -> float:
+    return float(np.mean(np.abs(pred - gt) / gt))
 
-    Fitting on relative rather than absolute error matters on driving data: unweighted least
-    squares in metres is dominated by the few far points (30-80 m) and gives worse AbsRel on the
-    many near ones than a plain median scale.
+
+def fit_scale_shift(pred: np.ndarray, gt: np.ndarray, iters: int = 50) -> Tuple[float, float]:
+    """(s, t) minimising AbsRel, i.e. mean |s * pred + t - gt| / gt.
+
+    Solved by iteratively reweighted least squares, the standard way to fit an L1 objective.
+    Squared-error fits are pulled by a few extreme pixels (LiDAR hits on edges the backbone
+    blurs) and scored worse than a plain median scale on nuScenes, which would make the most
+    lenient alignment look stricter than the others. Since (median scale, 0) is one of the
+    candidates, this fit never scores worse AbsRel than frame_scale on the same pixels.
     """
-    w = 1.0 / gt.astype(np.float64)
-    A = np.stack([pred * w, w], axis=1)
-    (s, t), *_ = np.linalg.lstsq(A, np.ones_like(w), rcond=None)
-    return float(s), float(t)
+    p = pred.astype(np.float64)
+    g = gt.astype(np.float64)
+    A = np.stack([p / g, 1.0 / g], axis=1)  # residual (s*p + t - g)/g = A @ [s, t] - 1
+    b = np.ones_like(g)
+    x = np.array([fit_scale(p, g), 0.0])
+    for _ in range(iters):
+        w = 1.0 / np.maximum(np.abs(A @ x - b), 1e-6)
+        sw = np.sqrt(w)
+        x_new, *_ = np.linalg.lstsq(A * sw[:, None], b * sw, rcond=None)
+        if np.allclose(x_new, x, rtol=1e-7, atol=1e-9):
+            x = x_new
+            break
+        x = x_new
+    candidates = [(float(x[0]), float(x[1])), (fit_scale(p, g), 0.0)]
+    return min(candidates, key=lambda c: _abs_rel(c[0] * p + c[1], g))
 
 
 def depth_metrics(pred: np.ndarray, gt: np.ndarray) -> Dict[str, float]:

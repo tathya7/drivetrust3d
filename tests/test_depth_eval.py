@@ -66,11 +66,12 @@ def test_evaluate_clip_frame_without_lidar():
     assert rows[0]["clip_scale/abs_rel"] == pytest.approx(0)
 
 
-def test_scale_shift_beats_scale_only_on_relative_error():
-    """With more freedom, the relative-error fit must not lose to the median scale on AbsRel."""
+def test_scale_shift_beats_scale_only_with_outliers():
+    """With more freedom, the scale-and-shift fit must not lose to the median scale on AbsRel."""
     rng = np.random.default_rng(1)
     gt = np.concatenate([rng.uniform(3, 10, 900), rng.uniform(40, 80, 100)])
     pred = (gt + rng.normal(0, 0.05, gt.size) * gt) / 30.0 + 0.1  # noisy, with an offset
+    pred[:20] *= 4  # 2% edge pixels where the prediction is far off
     s, t = fit_scale_shift(pred, gt)
     shifted = depth_metrics(s * pred + t, gt)["abs_rel"]
     scaled = depth_metrics(fit_scale(pred, gt) * pred, gt)["abs_rel"]
