@@ -1,0 +1,9 @@
+# nuScenes v1.0-trainval, file blob part 1 only (85 scenes), keyframes only.
+# Build the index once with:
+#   python scripts/slim_nuscenes.py --dataroot data/nuscenes-trainval --out-version v1.0-trainval-part01
+name: nuscenes_trainval01
+version: v1.0-trainval-part01
+dataroot: data/nuscenes-trainval
+cameras: [CAM_FRONT_LEFT, CAM_FRONT, CAM_FRONT_RIGHT, CAM_BACK_LEFT, CAM_BACK, CAM_BACK_RIGHT]
+lidar: LIDAR_TOP
+min_depth: 1.0
