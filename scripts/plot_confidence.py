@@ -99,6 +99,11 @@ def main() -> None:
         ]),
     ]
 
+    # A group with no pixels (e.g. no night scenes in this data) is dropped, and so is a panel
+    # left with fewer than two groups to compare.
+    panels = [(t, [g for g in gs if g[1].any()]) for t, gs in panels]
+    panels = [(t, gs) for t, gs in panels if len(gs) >= 2]
+
     stats = {}
     for _, groups in panels:
         for name, mask, _ in groups:
@@ -134,7 +139,9 @@ def draw(panels, stats, alignment, n_frames, n_pixels, bin_mid, floor_share, out
         "font.size": 10, "text.color": TEXT, "axes.labelcolor": TEXT_2, "xtick.color": TEXT_2,
         "ytick.color": TEXT_2, "axes.edgecolor": GRID, "axes.titlecolor": TEXT,
     })
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6), sharey=True, layout="constrained")
+    fig, axes = plt.subplots(1, len(panels), figsize=(5 * len(panels), 4.6), sharey=True,
+                             layout="constrained", squeeze=False)
+    axes = axes[0]
     x = bin_mid
     for ax, (title, groups) in zip(axes, panels):
         for name, _, color in groups:
