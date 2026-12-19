@@ -37,6 +37,7 @@ def main() -> None:
     p.add_argument("--dataroot", type=Path, help="overrides the dataset config's dataroot")
     p.add_argument("--cache-root", type=Path, help="overrides the experiment's cache_root")
     p.add_argument("--scenes", nargs="+", help="only these scenes (default: all)")
+    p.add_argument("--clips-per-scene", type=int, help="only this many clips per scene, spread evenly")
     p.add_argument("--max-clips", type=int, help="stop after this many new clips")
     p.add_argument("--device", default="auto", help="cuda, mps, cpu or auto")
     p.add_argument("--overwrite", action="store_true", help="recompute clips already in the cache")
@@ -52,7 +53,12 @@ def main() -> None:
     scenes = args.scenes or source.scenes()
     jobs = []
     for scene in scenes:
-        for start in source.clip_starts(scene, clips_cfg):
+        starts = source.clip_starts(scene, clips_cfg)
+        if args.clips_per_scene and len(starts) > args.clips_per_scene:
+            # evenly spaced, away from the scene's ends; one clip per scene is the middle one
+            n = args.clips_per_scene
+            starts = [starts[round((len(starts) - 1) * (k + 1) / (n + 1))] for k in range(n)]
+        for start in starts:
             out = clip_path(cache_root, exp["backbone"]["name"], ds["name"], scene, f"{scene}_{start:03d}")
             if args.overwrite or not out.exists():
                 jobs.append((scene, start, out))
