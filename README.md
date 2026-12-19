@@ -101,6 +101,54 @@ scale. LiDAR depth is ambiguous on see-through surfaces: in Boston scenes 0096 a
 a chain-link fence about 4 m away while VGGT sees the buildings behind it, which lifts the mean
 AbsRel of the two right cameras in Boston from a median of about 0.17 to 0.35–0.41.
 
+**Denser ground truth.** One LiDAR sweep leaves most pixels empty. Adding the sweeps from about
+a second before and after (nuScenes keyframes −2…+2, Waymo frames −10…+10) gives 3.6× as many
+scored pixels on nuScenes and 2.2× on Waymo. Only static surfaces are added
+(`drivetrust3d/gt/accumulate.py`):
+
+- Points inside any box that moves, or whose speed is unknown, are dropped.
+- Returns from the ego car's own body are dropped.
+- Surfaces the current sweep shows to be hidden, such as a wall behind a parked car, are
+  dropped, using the current sweep's range image.
+
+Added depths only fill pixels the current sweep left empty, so the single-sweep pixels and depths
+are unchanged. nuScenes ego poses have no height (z is 0 throughout) and only approximate roll
+and pitch. On a slope, a sweep from 10 m away then sits 20–40 cm off in height, which near the horizon
+lands ground returns on pixels whose true depth is much farther. Point-to-plane ICP against the
+current sweep removes this (`drivetrust3d/gt/registration.py`). Waymo's poses are full 6-DoF, and
+ICP there changes little.
+
+Held-out check (`scripts/check_accumulated_gt.py`): depth from the neighbouring sweeps alone,
+compared with the current sweep on pixels where both exist. "Off" means a ≥1.25× disagreement,
+the same threshold as a failed pixel.
+
+| added sweeps | nuScenes (day, 30 clips) off ≥1.25× | Waymo (30 clips) off ≥1.25× |
+|---|---:|---:|
+| no filtering | 7.0% | 5.1% |
+| hidden surfaces dropped | 3.9% | 1.6% |
+| ICP + hidden surfaces dropped (nuScenes default) | 3.0% | 1.5% |
+
+That is a tenth of VGGT's failure rate on either dataset. What remains lies along object edges
+and in foliage.
+
+The findings above hold with the denser ground truth. On the 170 nuScenes scenes:
+
+- CAM_BACK AUROC is 0.52 (0.53 before).
+- Night ranks better than day: AUROC 0.63 against 0.56.
+- Coverage beyond 40 m is 66% (68%).
+- Coverage on moving objects is 80% (83%).
+
+On Waymo:
+
+- AUROC is 0.78 and the oracle gain 0.59, both unchanged.
+- Beyond 40 m, coverage is 86.5%.
+
+The added pixels lie on static surfaces, which VGGT gets right more often: on nuScenes 29% of
+them fail, against 34% of current-sweep pixels. Pooled numbers therefore look a little better
+(AbsRel 0.206 against 0.233, 31% failed against 34%), and moving objects shrink from 1.9% of
+pixels to 0.5%. The tables above keep single-sweep ground truth; compare slices rather than
+pooled numbers across the two.
+
 Reproduce (after the setup and data steps below). For one dataset:
 
 ```bash
@@ -116,6 +164,16 @@ config, then:
 ```bash
 python scripts/plot_confidence.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml
 python scripts/eval_uncertainty.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml
+```
+
+For multi-sweep ground truth, use the `_ms` configs, such as
+`vggt_nuscenes_trainval01_ms.yaml` or `vggt_waymo_val_ms.yaml`, in `run_benchmark.py` and the
+later steps. They reuse the cached VGGT outputs, so `extract_features.py` need not run again. The
+held-out check samples 30 clips:
+
+```bash
+python scripts/check_accumulated_gt.py --config configs/experiments/vggt_nuscenes_trainval01_ms.yaml
+python scripts/check_accumulated_gt.py --config configs/experiments/vggt_waymo_val_ms.yaml
 ```
 
 ## Setup
