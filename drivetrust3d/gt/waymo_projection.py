@@ -20,6 +20,36 @@ from drivetrust3d.geometry import Size, transform_points
 from drivetrust3d.gt.lidar_projection import ProjectedLidar, nearest_per_pixel
 
 
+def distort(xy: np.ndarray, d: np.ndarray) -> np.ndarray:
+    """Brown-Conrady distortion of normalised coordinates, as in Waymo's camera calibration."""
+    k1, k2, p1, p2, k3 = d
+    x, y = xy[:, 0], xy[:, 1]
+    r2 = x * x + y * y
+    radial = 1 + k1 * r2 + k2 * r2**2 + k3 * r2**3
+    return np.stack([x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x),
+                     y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y], 1)
+
+
+def to_pixels(cam: WaymoCamera, p_cam: np.ndarray) -> np.ndarray:
+    """Full-resolution pixels of OpenCV camera-frame points, with lens distortion."""
+    xy = distort(p_cam[:, :2] / p_cam[:, 2:3], cam.distortion)
+    K = cam.intrinsics
+    return np.stack([K[0, 0] * xy[:, 0] + K[0, 2], K[1, 1] * xy[:, 1] + K[1, 2]], 1)
+
+
+def rolling_shutter_pixels(cam: WaymoCamera, points_global: np.ndarray, iters: int = 5) -> np.ndarray:
+    """Project with the pose at each pixel's own exposure time (fixed-point iteration).
+
+    Agrees with Waymo's own projection to a median of 1.4-1.8 px at full resolution
+    (scripts/check_waymo_projection.py). Used for points Waymo did not project, such as
+    returns from neighbouring sweeps.
+    """
+    uv = np.full((len(points_global), 2), [cam.width / 2, cam.height / 2])
+    for _ in range(iters):
+        uv = to_pixels(cam, cam.points_in_camera(points_global, uv))
+    return uv
+
+
 def waymo_pixels(lidar: WaymoLidar, projection: np.ndarray, camera_id: int) -> np.ndarray:
     """(N, 2) full-resolution pixel of each LiDAR point in one camera, NaN where it misses.
 
@@ -61,3 +91,38 @@ def project_waymo_lidar(
     index_map[pix] = index[chosen]
     return ProjectedLidar(uv=uv, depth=depth, depth_map=depth_map.reshape(height, width),
                           point_index=index, index_map=index_map.reshape(height, width))
+
+
+def project_global_points(
+    camera: WaymoCamera,
+    points_global: np.ndarray,
+    min_depth: float = 1.0,
+    image_size: Optional[Size] = None,
+):
+    """(uv, depth, index) of world points that land in the image, with our rolling-shutter
+    projection: for points Waymo did not project, such as returns from other sweeps.
+
+    uv is at image_size (default full resolution) with the same pixel-centre rescale as
+    project_waymo_lidar.
+    """
+    full_w, full_h = camera.width, camera.height
+    # Cheap pre-filter with the mid-readout pose and no distortion: in front, and near the
+    # image (the distortion polynomial is only valid near the field of view, so far-off points
+    # must not reach it).
+    p = transform_points(np.linalg.inv(camera.cam_to_global), points_global)
+    front = p[:, 2] > min_depth
+    uv0 = np.full((len(p), 2), -1e9)
+    K = camera.intrinsics
+    uv0[front] = (p[front] @ K.T)[:, :2] / p[front, 2:3]
+    margin = 0.1 * full_w
+    near = front & (uv0[:, 0] > -margin) & (uv0[:, 0] < full_w + margin) & (uv0[:, 1] > -margin) & (uv0[:, 1] < full_h + margin)
+    index = np.flatnonzero(near)
+    uv = rolling_shutter_pixels(camera, points_global[index])
+    depth = camera.points_in_camera(points_global[index], uv)[:, 2]
+
+    width, height = image_size or (full_w, full_h)
+    sx, sy = width / full_w, height / full_h
+    uv = np.stack([(uv[:, 0] + 0.5) * sx - 0.5, (uv[:, 1] + 0.5) * sy - 0.5], 1)
+    col, row = np.floor(uv[:, 0] + 0.5), np.floor(uv[:, 1] + 0.5)
+    keep = (depth > min_depth) & (col >= 0) & (col < width) & (row >= 0) & (row < height)
+    return uv[keep], depth[keep], index[keep]

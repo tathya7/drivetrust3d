@@ -1,0 +1,16 @@
+# VGGT on Waymo v2.0.1 validation, one frame x 5 cameras per clip, spaced like nuScenes:
+# a clip every 25 frames (2.5 s at 10 Hz) gives about 8 clips per 20 s segment.
+dataset: configs/datasets/waymo_val.yaml
+backbone:
+  name: vggt
+  checkpoint: facebook/VGGT-1B
+clips:
+  num_steps: 1      # frames per clip
+  stride: 5         # frames between steps (0.5 s, the nuScenes keyframe spacing)
+  clip_stride: 25   # frames between clip starts
+cache_root: cache
+ground_truth:
+  extra_sweeps: [-10, -5, 5, 10]   # neighbouring frames (0.1 s apart): +-1 s of static LiDAR
+eval:
+  min_depth: 1.0
+  max_depth: 80.0

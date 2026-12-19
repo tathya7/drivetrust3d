@@ -14,6 +14,7 @@ TEXT, TEXT_2, GRID = "#191919", "#666666", "#e6e6e6"
 GROUP_COLOR = {
     "background": BLUE, "static objects": AQUA, "moving objects": ORANGE,
     "other 5 cameras": BLUE, "CAM_BACK": ORANGE, "day": BLUE, "night": ORANGE, "dry": BLUE, "rain": ORANGE,
+    "current sweep": BLUE, "added sweeps": ORANGE,
 }
 ALIGNMENT_LABEL = {
     "frame_scale_shift": "scale and shift fitted per image",

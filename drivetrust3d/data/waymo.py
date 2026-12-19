@@ -187,6 +187,7 @@ class WaymoSegment:
     def __init__(self, root: Path, segment: str):
         self.root = Path(root)
         self.name = segment
+        self._range_cache: Dict[tuple, np.ndarray] = {}
 
     def _read(self, component: str, columns: Optional[Sequence[str]] = None, filters=None):
         import pyarrow.parquet as pq
@@ -268,13 +269,41 @@ class WaymoSegment:
             )
         return {name: out[name] for name in CAMERA_ORDER if name in out}
 
+    RANGE_COMPONENTS = {"lidar": "LiDARComponent", "lidar_pose": "LiDARPoseComponent",
+                        "lidar_camera_projection": "LiDARCameraProjectionComponent"}
+
+    def prefetch(self, timestamps: Sequence[int]) -> None:
+        """Read the top-LiDAR range images of many frames in one pass per component.
+
+        Each parquet read scans the whole file, so reading frames one at a time is slow; this
+        reads every frame a clip needs at once and keeps it until the next prefetch.
+        """
+        wanted = sorted(set(int(t) for t in timestamps))
+        self._range_cache = {}
+        for component in self.RANGE_COMPONENTS:
+            self._load_range_images(component, "range_image_return1", wanted)
+
+    def _load_range_images(self, component: str, field: str, timestamps: Sequence[int]) -> None:
+        import pyarrow.parquet as pq
+
+        prefix = self.RANGE_COMPONENTS[component]
+        values, shape = _col(prefix, f"{field}.values"), _col(prefix, f"{field}.shape")
+        path = self.root / component / f"{self.name}.parquet"
+        if not path.exists():
+            raise FileNotFoundError(f"{path} (download this component of the segment)")
+        t = pq.read_table(path, columns=["key.frame_timestamp_micros", values, shape],
+                          filters=[("key.frame_timestamp_micros", "in", list(timestamps)),
+                                   ("key.laser_name", "=", TOP_LIDAR)])
+        shapes = t.column(shape).to_pylist()
+        for i, ts in enumerate(t.column("key.frame_timestamp_micros").to_pylist()):
+            flat = t.column(values)[i].values.to_numpy(zero_copy_only=False)  # no Python floats
+            self._range_cache[(component, field, ts)] = flat.astype(np.float32).reshape(shapes[i])
+
     def _range_image(self, component: str, field: str, timestamp: int) -> np.ndarray:
-        prefix = {"lidar": "LiDARComponent", "lidar_pose": "LiDARPoseComponent",
-                  "lidar_camera_projection": "LiDARCameraProjectionComponent"}[component]
-        t = self._read(component, [_col(prefix, f"{field}.values"), _col(prefix, f"{field}.shape")],
-                       filters=[("key.frame_timestamp_micros", "=", timestamp), ("key.laser_name", "=", TOP_LIDAR)])
-        values = np.asarray(t[_col(prefix, f"{field}.values")][0], dtype=np.float32)
-        return values.reshape(t[_col(prefix, f"{field}.shape")][0])
+        key = (component, field, timestamp)
+        if key not in self._range_cache:
+            self._load_range_images(component, field, [timestamp])
+        return self._range_cache[key]
 
     def lidar(self, timestamp: int) -> WaymoLidar:
         cal = self.top_lidar_calibration

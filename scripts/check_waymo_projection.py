@@ -23,33 +23,10 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from drivetrust3d.data.waymo import CAMERA_ORDER, WaymoCamera, WaymoSegment, list_segments  # noqa: E402
+from drivetrust3d.data.waymo import CAMERA_ORDER, WaymoSegment, list_segments  # noqa: E402
 from drivetrust3d.geometry import transform_points  # noqa: E402
-from drivetrust3d.gt.waymo_projection import project_waymo_lidar, waymo_pixels  # noqa: E402
-
-
-def distort(xy: np.ndarray, d: np.ndarray) -> np.ndarray:
-    """Brown-Conrady distortion of normalised coordinates, as in Waymo's camera calibration."""
-    k1, k2, p1, p2, k3 = d
-    x, y = xy[:, 0], xy[:, 1]
-    r2 = x * x + y * y
-    radial = 1 + k1 * r2 + k2 * r2**2 + k3 * r2**3
-    return np.stack([x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x),
-                     y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y], 1)
-
-
-def to_pixels(cam: WaymoCamera, p_cam: np.ndarray) -> np.ndarray:
-    xy = distort(p_cam[:, :2] / p_cam[:, 2:3], cam.distortion)
-    K = cam.intrinsics
-    return np.stack([K[0, 0] * xy[:, 0] + K[0, 2], K[1, 1] * xy[:, 1] + K[1, 2]], 1)
-
-
-def rolling_shutter_pixels(cam: WaymoCamera, points_global: np.ndarray, iters: int = 5) -> np.ndarray:
-    """Project with the pose at each pixel's own exposure time (fixed-point iteration)."""
-    uv = np.full((len(points_global), 2), [cam.width / 2, cam.height / 2])
-    for _ in range(iters):
-        uv = to_pixels(cam, cam.points_in_camera(points_global, uv))
-    return uv
+from drivetrust3d.gt.waymo_projection import (  # noqa: E402
+    project_waymo_lidar, rolling_shutter_pixels, to_pixels, waymo_pixels)
 
 
 def main() -> None:

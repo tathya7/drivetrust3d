@@ -6,7 +6,9 @@ Reads every clip in the experiment's cache and writes, under outputs/benchmark/<
   frames.csv   one row per image: clip, camera, night/rain, alignment fits and metrics
   pixels.npz   every evaluated LiDAR pixel: raw prediction, LiDAR depth, native confidence,
                motion label (background / static object / moving object), pixel position and
-               frame index (the input for confidence-vs-error analysis)
+               frame index (the input for confidence-vs-error analysis); with
+               ground_truth.extra_sweeps in the config, also whether each depth comes from an
+               added neighbouring sweep (drivetrust3d/gt/accumulate.py)
   summary.md   mean metrics overall, per camera and day vs night, with the git commit
 """
 
@@ -51,6 +53,7 @@ def main() -> None:
     cache_root = args.cache_root.resolve() if args.cache_root else resolve(exp["cache_root"])
     out_dir = args.out.resolve() if args.out else REPO_ROOT / "outputs/benchmark" / exp_path.stem
     min_depth, max_depth = exp["eval"]["min_depth"], exp["eval"]["max_depth"]
+    extra_sweeps = exp.get("ground_truth", {}).get("extra_sweeps", [])
 
     clip_files = sorted((cache_root / exp["backbone"]["name"] / ds["name"]).glob("*/*.npz"))
     if not clip_files:
@@ -63,7 +66,8 @@ def main() -> None:
         output, meta = load_clip(path)
         commits.add((meta["git"]["commit"], meta["git"]["dirty"]))
         cond = source.conditions(meta["scene"])
-        truth = source.ground_truth(meta, output.image_size, output.content_boxes(), min_depth)
+        truth = source.ground_truth(meta, output.image_size, output.content_boxes(), min_depth,
+                                    **({"extra_sweeps": extra_sweeps} if extra_sweeps else {}))
         gt = np.stack([t.depth for t in truth])
         rows = evaluate_clip(output.depth, gt, min_depth, max_depth)
 
@@ -83,6 +87,8 @@ def main() -> None:
             pixels["gt"].append(gt[i][m])
             pixels["conf"].append(output.depth_conf[i][m])
             pixels["motion"].append(truth[i].motion[m])
+            if extra_sweeps:
+                pixels["accumulated"].append(truth[i].accumulated[m])
         print(f"[{k}/{len(clip_files)}] {meta['clip_id']}: clip_scale AbsRel "
               f"{np.nanmean([r['clip_scale/abs_rel'] for r in rows]):.3f}")
 
@@ -130,7 +136,9 @@ def render_summary(frames, exp, ds, commits, git_now, exp_path, camera_order) ->
         "",
         f"{exp['backbone']['name']} ({exp['backbone'].get('checkpoint', '')}) on {ds['name']} {ds['version']}: "
         f"{n_clips} clips, {len(frames)} images. LiDAR depth in ({exp['eval']['min_depth']}, "
-        f"{exp['eval']['max_depth']}] m; mean of per-image metrics.",
+        f"{exp['eval']['max_depth']}] m; mean of per-image metrics. Ground truth: "
+        + (f"current sweep plus static points from sweeps at offsets {exp['ground_truth']['extra_sweeps']}."
+           if exp.get("ground_truth", {}).get("extra_sweeps") else "the current LiDAR sweep only."),
         "",
         f"Features from commit {commit_note}; scored at commit {(git_now['commit'] or 'none')[:7]}"
         f"{' (dirty)' if git_now['dirty'] else ''}.",

@@ -14,12 +14,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from drivetrust3d.data.clips import CLIP_CAMERA_ORDER, make_clip, scene_clip_starts
 from drivetrust3d.geometry import transform_points
+from drivetrust3d.gt.accumulate import accumulate_static, fill_empty
 from drivetrust3d.gt.motion import BACKGROUND, motion_labels
 
 # Waymo has no rear camera: front first, then clockwise seen from above, as for nuScenes.
@@ -42,20 +43,24 @@ class ClipInputs:
 class FrameTruth:
     depth: np.ndarray  # (H, W) float32 LiDAR depth in metres at the backbone input; 0 = none
     motion: np.ndarray  # (H, W) uint8 motion label of the LiDAR return at each pixel
+    accumulated: Optional[np.ndarray] = None  # (H, W) bool: depth comes from a neighbouring sweep
 
 
-def place(image_maps: Tuple[np.ndarray, np.ndarray], box: Sequence[int], canvas_size: Tuple[int, int]) -> FrameTruth:
-    """Put (depth, motion) maps of one image at its content box inside the backbone input."""
-    depth, motion = image_maps
+def place(truth: FrameTruth, box: Sequence[int], canvas_size: Tuple[int, int]) -> FrameTruth:
+    """Put one image's ground truth at its content box inside the backbone input."""
     x0, y0, w, h = (int(v) for v in box)
     W, H = canvas_size
     if (x0, y0, w, h) == (0, 0, W, H):
-        return FrameTruth(depth, motion)
-    out_d = np.zeros((H, W), dtype=depth.dtype)
-    out_m = np.full((H, W), BACKGROUND, dtype=motion.dtype)
-    out_d[y0:y0 + h, x0:x0 + w] = depth
-    out_m[y0:y0 + h, x0:x0 + w] = motion
-    return FrameTruth(out_d, out_m)
+        return truth
+
+    def pad(a: Optional[np.ndarray], fill):
+        if a is None:
+            return None
+        out = np.full((H, W), fill, dtype=a.dtype)
+        out[y0:y0 + h, x0:x0 + w] = a
+        return out
+
+    return FrameTruth(pad(truth.depth, 0), pad(truth.motion, BACKGROUND), pad(truth.accumulated, False))
 
 
 def _label_map(index_map: np.ndarray, point_labels: np.ndarray) -> np.ndarray:
@@ -63,6 +68,27 @@ def _label_map(index_map: np.ndarray, point_labels: np.ndarray) -> np.ndarray:
     hit = index_map >= 0
     out[hit] = point_labels[index_map[hit]]
     return out
+
+
+def _truth(depth_map, index_map, labels, added=None, holdout: bool = False) -> FrameTruth:
+    """Single-sweep maps, plus added (uv, depth, index, labels) filling the empty pixels.
+
+    holdout: drop the current sweep and keep only the added depths, to check them against it.
+    """
+    motion = _label_map(index_map, labels)
+    if added is None:
+        return FrameTruth(depth_map, motion)
+    if holdout:
+        depth_map = np.zeros_like(depth_map)
+    uv, depth, index, added_labels = added
+    pix, chosen = fill_empty(depth_map, uv, depth)
+    d, m = depth_map.copy().reshape(-1), motion.reshape(-1)
+    acc = np.zeros(d.shape, dtype=bool)
+    d[pix] = depth[chosen]
+    m[pix] = added_labels[index[chosen]]
+    acc[pix] = True
+    shape = depth_map.shape
+    return FrameTruth(d.reshape(shape), m.reshape(shape), acc.reshape(shape))
 
 
 class NuScenesSource:
@@ -89,18 +115,55 @@ class NuScenesSource:
     def conditions(self, scene: str) -> Dict[str, bool]:
         return self.nusc.scene_conditions(scene)
 
-    def ground_truth(self, meta: dict, canvas_size, boxes: np.ndarray, min_depth: float) -> List[FrameTruth]:
-        from drivetrust3d.gt.lidar_projection import project_lidar
+    def _sweep(self, sample):
+        raw = sample.lidar.load_raw()
+        pts = raw[:, :3].astype(np.float64)
+        return pts, raw[:, 4].astype(np.int64), self.nusc.annotations(sample.token)
 
+    def ground_truth(self, meta: dict, canvas_size, boxes: np.ndarray, min_depth: float,
+                     extra_sweeps: Sequence[int] = (), holdout: bool = False,
+                     occlusion_filter: bool = True, register: bool = True) -> List[FrameTruth]:
+        """extra_sweeps: offsets in keyframes (0.5 s apart) of the sweeps to add, e.g. -2 -1 1 2.
+
+        register: align each added sweep to the current one by ICP first, because nuScenes ego
+        poses have no height and only approximate roll and pitch.
+        """
+        from drivetrust3d.geometry import invert_transform, resize_intrinsics
+        from drivetrust3d.gt.lidar_projection import project_lidar, project_points
+
+        tokens = self.nusc.scene_sample_tokens(meta["scene"])
         samples = [self.nusc.get_sample(t) for t in meta["sample_tokens"]]
-        points = [s.lidar.load_points() for s in samples]
-        labels = [motion_labels(transform_points(s.lidar.lidar_to_global, p), self.nusc.annotations(s.token))
-                  for s, p in zip(samples, points)]
+        per_step = []
+        for s in samples:
+            pts, beam, anns = self._sweep(s)
+            to_global = s.lidar.lidar_to_global
+            labels = motion_labels(transform_points(to_global, pts), anns)
+            added = None
+            if extra_sweeps:
+                i = tokens.index(s.token)
+                neighbours = []
+                for o in extra_sweeps:
+                    if 0 <= i + o < len(tokens) and o != 0:
+                        n = self.nusc.get_sample(tokens[i + o])
+                        n_pts, _, n_anns = self._sweep(n)
+                        neighbours.append((transform_points(n.lidar.lidar_to_global, n_pts), n_pts, n_anns))
+                g = accumulate_static(pts, beam, anns, invert_transform(to_global), neighbours, n_azimuth=1080,
+                                      occlusion_filter=occlusion_filter, register=register)
+                added = (g, motion_labels(g, anns))
+            per_step.append((pts, labels, added))
         out = []
         for step, ch, box in zip(meta["steps"], meta["channels"], boxes):
-            pr = project_lidar(samples[step].lidar, samples[step].cameras[ch], points[step],
-                               min_depth=min_depth, image_size=(int(box[2]), int(box[3])))
-            out.append(place((pr.depth_map, _label_map(pr.index_map, labels[step])), box, canvas_size))
+            pts, labels, added = per_step[step]
+            cam = samples[step].cameras[ch]
+            size = (int(box[2]), int(box[3]))
+            pr = project_lidar(samples[step].lidar, cam, pts, min_depth=min_depth, image_size=size)
+            proj = None
+            if added is not None:
+                K = resize_intrinsics(cam.intrinsics, (cam.width, cam.height), size)
+                uv, depth, index = project_points(transform_points(invert_transform(cam.cam_to_global), added[0]),
+                                                  K, size, min_depth=min_depth)
+                proj = (uv, depth, index, added[1])
+            out.append(place(_truth(pr.depth_map, pr.index_map, labels, proj, holdout), box, canvas_size))
         return out
 
 
@@ -148,21 +211,52 @@ class WaymoSource:
         c = self.segment(scene).conditions
         return {"night": c["night"], "rain": c["rain"]}
 
-    def ground_truth(self, meta: dict, canvas_size, boxes: np.ndarray, min_depth: float) -> List[FrameTruth]:
-        from drivetrust3d.gt.waymo_projection import project_waymo_lidar
+    def ground_truth(self, meta: dict, canvas_size, boxes: np.ndarray, min_depth: float,
+                     extra_sweeps: Sequence[int] = (), holdout: bool = False,
+                     occlusion_filter: bool = True, register: bool = False) -> List[FrameTruth]:
+        """extra_sweeps: offsets in frames (0.1 s apart) of the sweeps to add, e.g. -10 -5 5 10.
+
+        register: off by default; Waymo's poses are full 6-DoF (check_accumulated_gt.py compares).
+        """
+        from drivetrust3d.gt.waymo_projection import project_global_points, project_waymo_lidar
 
         seg = self.segment(meta["scene"])
+        all_ts = seg.timestamps
+        wanted = []
+        for ts in meta["timestamps"]:
+            i = all_ts.index(ts)
+            wanted += [all_ts[i + o] for o in (0, *extra_sweeps) if 0 <= i + o < len(all_ts)]
+        seg.prefetch(wanted)
+        sensor_from_vehicle = np.linalg.inv(seg.top_lidar_calibration["extrinsic"])
         per_step = []
         for ts in meta["timestamps"]:
             lidar = seg.lidar(ts)
-            labels = motion_labels(transform_points(lidar.lidar_to_global, lidar.points), seg.boxes(ts))
-            per_step.append((seg.cameras(ts, with_images=False), lidar, seg.waymo_projection(ts), labels))
+            anns = seg.boxes(ts)
+            labels = motion_labels(transform_points(lidar.lidar_to_global, lidar.points), anns)
+            added = None
+            if extra_sweeps:
+                i = all_ts.index(ts)
+                neighbours = []
+                for o in extra_sweeps:
+                    if 0 <= i + o < len(all_ts) and o != 0:
+                        n = seg.lidar(all_ts[i + o])
+                        neighbours.append((transform_points(n.lidar_to_global, n.points),
+                                           transform_points(sensor_from_vehicle, n.points), seg.boxes(all_ts[i + o])))
+                g = accumulate_static(transform_points(sensor_from_vehicle, lidar.points), lidar.pixel[:, 0], anns,
+                                      sensor_from_vehicle @ np.linalg.inv(lidar.lidar_to_global), neighbours,
+                                      n_azimuth=2650, occlusion_filter=occlusion_filter, register=register)
+                added = (g, motion_labels(g, anns))
+            per_step.append((seg.cameras(ts, with_images=False), lidar, seg.waymo_projection(ts), labels, added))
         out = []
         for step, ch, box in zip(meta["steps"], meta["channels"], boxes):
-            cams, lidar, projection, labels = per_step[step]
-            pr = project_waymo_lidar(lidar, cams[ch], projection, min_depth=min_depth,
-                                     image_size=(int(box[2]), int(box[3])))
-            out.append(place((pr.depth_map, _label_map(pr.index_map, labels)), box, canvas_size))
+            cams, lidar, projection, labels, added = per_step[step]
+            size = (int(box[2]), int(box[3]))
+            pr = project_waymo_lidar(lidar, cams[ch], projection, min_depth=min_depth, image_size=size)
+            proj = None
+            if added is not None:
+                uv, depth, index = project_global_points(cams[ch], added[0], min_depth=min_depth, image_size=size)
+                proj = (uv, depth, index, added[1])
+            out.append(place(_truth(pr.depth_map, pr.index_map, labels, proj, holdout), box, canvas_size))
         return out
 
 

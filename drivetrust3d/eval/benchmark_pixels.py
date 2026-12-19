@@ -30,6 +30,7 @@ class BenchmarkPixels:
     aligned: np.ndarray  # prediction after the chosen alignment, metres
     conf: np.ndarray  # the backbone's own depth confidence
     motion: np.ndarray  # BACKGROUND / STATIC_OBJECT / MOVING_OBJECT
+    accumulated: np.ndarray  # bool: depth from an added neighbouring sweep (False without them)
 
     def __len__(self) -> int:
         return len(self.gt)
@@ -58,12 +59,13 @@ def load_benchmark_pixels(bench_dirs: Union[Path, Sequence[Path]], alignment: st
         scale = np.array([float(f[f"{alignment}/scale"]) for f in rows])
         shift = np.array([float(f[f"{alignment}/shift"]) for f in rows])
         fid = px["frame_id"]
+        acc = px["accumulated"] if "accumulated" in px.files else np.zeros(len(fid), dtype=bool)
         parts.append((fid + len(frames), px["gt"].astype(np.float64),
                       np.maximum(scale[fid] * px["pred"] + shift[fid], MIN_ALIGNED_DEPTH),
-                      px["conf"], px["motion"]))
+                      px["conf"], px["motion"], acc))
         frames += rows
-    fid, gt, aligned, conf, motion = (np.concatenate(a) for a in zip(*parts))
-    return BenchmarkPixels(frames, fid, gt, aligned, conf, motion)
+    fid, gt, aligned, conf, motion, acc = (np.concatenate(a) for a in zip(*parts))
+    return BenchmarkPixels(frames, fid, gt, aligned, conf, motion, acc)
 
 
 def slice_panels(px: BenchmarkPixels) -> List[Panel]:
@@ -92,6 +94,10 @@ def slice_panels(px: BenchmarkPixels) -> List[Panel]:
         ("Rain", [
             ("dry", ~is_rain),
             ("rain", is_rain),
+        ]),
+        ("Ground truth source", [
+            ("current sweep", ~px.accumulated),
+            ("added sweeps", px.accumulated),
         ]),
         ("LiDAR distance", [
             (f"{lo:.0f}–{hi:.0f} m", (px.gt > lo) & (px.gt <= hi)) for lo, hi in DISTANCE_BANDS
