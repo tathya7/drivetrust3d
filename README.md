@@ -133,6 +133,34 @@ python scripts/slim_nuscenes.py --dataroot data/nuscenes-trainval --out-version 
 
 Rerun the last command after extracting more blobs; it picks up every complete scene.
 
+**Waymo Open Dataset v2.0.1** (about 600 MB per 20 s segment for the parts used here): accept the
+licence at [waymo.com/open](https://waymo.com/open/download) with a Google account, install the
+[Google Cloud CLI](https://cloud.google.com/sdk/docs/install), and sign in with that account.
+Access can take a few minutes to arrive after accepting the licence. Check it with:
+
+```bash
+gcloud auth login
+gcloud storage ls gs://waymo_open_dataset_v_2_0_1/
+```
+
+Each segment is split into components, one parquet file each. Download these nine for every
+segment into `data/waymo/v2.0.1/<split>/<component>/`: `camera_image`, `camera_calibration`,
+`lidar`, `lidar_calibration`, `lidar_pose`, `vehicle_pose`, `lidar_box`,
+`lidar_camera_projection` and `stats`. For example, for one validation segment:
+
+```bash
+SEG=10203656353524179475_7625_000_7645_000
+for c in camera_image camera_calibration lidar lidar_calibration lidar_pose vehicle_pose lidar_box lidar_camera_projection stats; do mkdir -p data/waymo/v2.0.1/validation/$c && gcloud storage cp gs://waymo_open_dataset_v_2_0_1/validation/$c/$SEG.parquet data/waymo/v2.0.1/validation/$c/; done
+python scripts/check_waymo_projection.py --segment $SEG
+```
+
+Waymo's cameras have a rolling shutter: each image is read out column by column over about
+44 ms, in which the car can move close to a metre. Ground truth takes each LiDAR return's pixel
+from Waymo's own projection and its depth from the camera pose at the moment that column was
+exposed. The check script re-derives Waymo's pixels with that timing model; it agrees to a
+median of 1.4–1.8 px and a 95th percentile of about 3 px at full resolution (1920 px wide) on
+all five cameras, against up to 20 px median with one pose per image at 18 m/s.
+
 ## Checking the projection
 
 The first command checks the first keyframe of the first scene, the second a night scene, and

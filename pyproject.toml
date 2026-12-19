@@ -18,6 +18,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Waymo Open Dataset v2 ships as parquet tables, one file per segment and component.
+waymo = ["pyarrow>=14,<22"]  # 22+ needs NumPy 2; VGGT keeps NumPy 1.26 here
 # Pinned to the commit tested here; bump deliberately and note it in results.
 vggt = [
     "torch>=2.3",
