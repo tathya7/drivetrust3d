@@ -44,6 +44,7 @@ class FrameTruth:
     depth: np.ndarray  # (H, W) float32 LiDAR depth in metres at the backbone input; 0 = none
     motion: np.ndarray  # (H, W) uint8 motion label of the LiDAR return at each pixel
     accumulated: Optional[np.ndarray] = None  # (H, W) bool: depth comes from a neighbouring sweep
+    focal: Optional[float] = None  # true horizontal focal length (px) at the image's input size
 
 
 def place(truth: FrameTruth, box: Sequence[int], canvas_size: Tuple[int, int]) -> FrameTruth:
@@ -60,7 +61,7 @@ def place(truth: FrameTruth, box: Sequence[int], canvas_size: Tuple[int, int]) -
         out[y0:y0 + h, x0:x0 + w] = a
         return out
 
-    return FrameTruth(pad(truth.depth, 0), pad(truth.motion, BACKGROUND), pad(truth.accumulated, False))
+    return FrameTruth(pad(truth.depth, 0), pad(truth.motion, BACKGROUND), pad(truth.accumulated, False), truth.focal)
 
 
 def _label_map(index_map: np.ndarray, point_labels: np.ndarray) -> np.ndarray:
@@ -157,13 +158,15 @@ class NuScenesSource:
             cam = samples[step].cameras[ch]
             size = (int(box[2]), int(box[3]))
             pr = project_lidar(samples[step].lidar, cam, pts, min_depth=min_depth, image_size=size)
+            K = resize_intrinsics(cam.intrinsics, (cam.width, cam.height), size)
             proj = None
             if added is not None:
-                K = resize_intrinsics(cam.intrinsics, (cam.width, cam.height), size)
                 uv, depth, index = project_points(transform_points(invert_transform(cam.cam_to_global), added[0]),
                                                   K, size, min_depth=min_depth)
                 proj = (uv, depth, index, added[1])
-            out.append(place(_truth(pr.depth_map, pr.index_map, labels, proj, holdout), box, canvas_size))
+            truth = _truth(pr.depth_map, pr.index_map, labels, proj, holdout)
+            truth.focal = float(K[0, 0])
+            out.append(place(truth, box, canvas_size))
         return out
 
 
@@ -256,7 +259,9 @@ class WaymoSource:
             if added is not None:
                 uv, depth, index = project_global_points(cams[ch], added[0], min_depth=min_depth, image_size=size)
                 proj = (uv, depth, index, added[1])
-            out.append(place(_truth(pr.depth_map, pr.index_map, labels, proj, holdout), box, canvas_size))
+            truth = _truth(pr.depth_map, pr.index_map, labels, proj, holdout)
+            truth.focal = float(cams[ch].intrinsics[0, 0] * size[0] / cams[ch].width)
+            out.append(place(truth, box, canvas_size))
         return out
 
 

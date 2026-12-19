@@ -76,7 +76,8 @@ def main() -> None:
             frames.append({
                 "frame_id": frame_id, "clip_id": meta["clip_id"], "scene": meta["scene"],
                 "step": meta["steps"][i], "channel": meta["channels"][i],
-                "night": cond["night"], "rain": cond["rain"], **row,
+                "night": cond["night"], "rain": cond["rain"],
+                "focal_true": truth[i].focal, "focal_pred": float(output.intrinsics[i][0, 0]), **row,
             })
             m = valid_mask(gt[i], min_depth, max_depth)
             v, u = np.nonzero(m)
@@ -158,7 +159,28 @@ def render_summary(frames, exp, ds, commits, git_now, exp_path, camera_order) ->
         "",
         table(group_means(frames, lambda f: f["channel"]), list(camera_order)),
         "",
+        "## Camera geometry",
+        "",
+        "Medians per camera. Focal: predicted horizontal focal length over the true one at the "
+        "same input size (1 = right; above 1 = the model thinks the lens is narrower than it is). "
+        "Own scale: the camera's own best depth scale (frame_scale) over its clip's shared scale "
+        "(clip_scale); below 1 = depth predicted too far relative to the rig's other cameras.",
+        "",
+        camera_geometry(frames, camera_order),
+        "",
     ])
+
+
+def camera_geometry(frames, camera_order) -> str:
+    lines = ["| camera | frames | focal, predicted / true | own scale / clip scale |", "|---|---:|---:|---:|"]
+    for ch in camera_order:
+        rs = [f for f in frames if f["channel"] == ch and f["n_pixels"] > 0]
+        if not rs:
+            continue
+        focal = np.median([f["focal_pred"] / f["focal_true"] for f in rs])
+        scale = np.median([f["frame_scale/scale"] / f["clip_scale/scale"] for f in rs])
+        lines.append(f"| {ch} | {len(rs)} | {focal:.2f} | {scale:.2f} |")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":
