@@ -5,10 +5,10 @@ and camera poses in one pass, but their confidence can't be trusted on driving d
 DriveTrust3D is an open benchmark and a plug-in uncertainty module that tell a driving stack
 which pixels, poses and views to trust, checked against LiDAR on Waymo and nuScenes.
 
-> Status: week 1. First results on nuScenes-mini below; Waymo, more backbones and the
-> uncertainty module come next.
+> Status: before v0.1. Results on nuScenes and Waymo below; more backbones and the uncertainty
+> module come next.
 
-## First results: VGGT on nuScenes
+## First results: VGGT on nuScenes and Waymo
 
 VGGT-1B, frozen, on clips of one keyframe × 6 cameras, scored against LiDAR depth in 1–80 m on
 three sets: nuScenes-mini, and two file blobs of nuScenes trainval, one all daytime (Singapore
@@ -20,6 +20,7 @@ ways, from most to least lenient:
 | nuScenes-mini | 10 (3 night) | 510 | 0.140 | 0.159 | 0.200 | 0.719 |
 | trainval blob 1, day | 85 | 4,098 | 0.128 | 0.166 | 0.203 | 0.744 |
 | trainval blob 10, night | 85 | 4,206 | 0.191 | 0.224 | 0.258 | 0.596 |
+| Waymo val, 31 day + 19 night | 50 | 2,000 | 0.092 | 0.108 | 0.144 | 0.843 |
 
 The usual per-image protocol hides a 35–59% rise in error that a driving stack would see, since
 a stack cannot refit each camera to LiDAR (one scale per clip shares it across the rig).
@@ -63,8 +64,38 @@ scenes, one scale per clip; definitions are in `drivetrust3d/eval/uncertainty.py
 
 ![Coverage of intervals derived from VGGT's confidence against their claimed level, per slice, on 170 nuScenes scenes](docs/figures/calibration_clip_scale.png)
 
-Caveats: one camera rig (nuScenes), so the CAM_BACK result rests on one wide-angle camera; night
-and rain are Singapore only; moving-object labels come from annotated 3D boxes; each clip covers
+**Same-lens control: Waymo.** 50 Waymo validation segments (Phoenix, San Francisco and other
+locations; 19 at night), one frame × 5 cameras per clip, scored the same way. Waymo's five
+cameras share one lens type and none faces backwards, so Waymo cannot test CAM_BACK itself; it
+tests whether the rest holds on another rig. Neither dataset is in VGGT's training data. Waymo's
+40.1M LiDAR pixels give, with one scale per clip:
+
+- **Easier, and the confidence is far more useful.** 16% of pixels fail (34% on nuScenes);
+  confidence detects them with AUROC 0.78 (0.62) and reaches 59% of the best possible
+  sparsification gain (36%). Better images (1920×1280 against 1600×900) and denser LiDAR
+  (64 beams against 32) may both contribute; this benchmark cannot separate them.
+- **A smaller cross-camera scale offset without a wide lens, and the confidence sees it.** The
+  side cameras' own best scale is 0.92 (SIDE_RIGHT) and 0.97 (SIDE_LEFT) of the rig's, against
+  0.81 for nuScenes CAM_BACK and 1.00–1.04 for the front cameras. With one scale per clip their
+  AbsRel is 0.22 and 0.16 against 0.11 for the front cameras. Unlike on CAM_BACK, VGGT is less
+  confident there (15–16% of their pixels in its top 20%, against 22–25%) and its confidence
+  still ranks their errors (AUROC 0.67–0.76, against 0.51–0.54 on CAM_BACK).
+- **Night replicates.** Night raises AbsRel from 0.119 to 0.184 (+55%; +48% on nuScenes) and
+  VGGT again compensates: its intervals cover 89.7% at night, where one shared interval covers
+  83.8%.
+- **Beyond 40 m replicates; moving objects do not.** Beyond 40 m, 34% of pixels fail, AUROC is
+  the lowest of any slice (0.70) and the 90% interval covers 86%. On moving objects the ranking
+  is weaker than on background (AUROC 0.69 against 0.78) but the intervals are, if anything, too
+  wide (91% covered), unlike nuScenes (83%).
+- **No sharper than ignoring it.** VGGT's 90% intervals average ×1.38 against ×1.35
+  for one shared interval: the confidence moves width to night and far range rather than
+  narrowing intervals overall.
+
+![Coverage of intervals derived from VGGT's confidence against their claimed level, per slice, on 50 Waymo segments](docs/figures/waymo_calibration_clip_scale.png)
+
+Caveats: the CAM_BACK result rests on one wide-angle camera on one rig (nuScenes); Waymo has
+no equivalent camera, only a milder side-camera offset. nuScenes night and rain are Singapore
+only, and Waymo's validation split has one rain segment, so rain is untested beyond that; moving-object labels come from annotated 3D boxes; each clip covers
 one moment, without temporal context; the CAM_BACK effect appears only when cameras share one
 scale. LiDAR depth is ambiguous on see-through surfaces: in Boston scenes 0096 and 0097 LiDAR hits
 a chain-link fence about 4 m away while VGGT sees the buildings behind it, which lifts the mean
