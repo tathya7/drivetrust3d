@@ -1,4 +1,4 @@
-# Day 4: VGGT on nuScenes-mini, one keyframe x 6 cameras per clip.
+# Pi3X on nuScenes-mini, one keyframe x 6 cameras per clip.
 # Raise num_steps to 8-16 for the benchmark runs (needs a GPU: about 50-100 frames per clip).
 dataset: configs/datasets/nuscenes_mini.yaml
 backbone:

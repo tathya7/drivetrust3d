@@ -129,3 +129,20 @@ def benchmark_runs(repo_root: Path, configs: Sequence[Path], bench_dirs: Sequenc
     if all(lb.startswith("nuScenes ") for lb in labels):  # "nuScenes v1 + v2", not "nuScenes v1 + nuScenes v2"
         return dirs, out, "nuScenes " + " + ".join(lb[len("nuScenes "):] for lb in labels)
     return dirs, out, " + ".join(labels)
+
+
+BACKBONE_LABEL = {"vggt": "VGGT", "pi3": "π3", "pi3x": "Pi3X"}
+
+
+def backbone_label(repo_root: Path, configs: Sequence[Path]) -> str:
+    """Display name of the backbone the configs score; pooling different backbones is refused."""
+    import yaml
+
+    names = set()
+    for c in configs:
+        path = Path(c) if Path(c).is_absolute() else repo_root / c
+        names.add(yaml.safe_load(path.read_text())["backbone"]["name"])
+    if len(names) != 1:
+        raise ValueError(f"configs score different backbones: {sorted(names)}")
+    name = names.pop()
+    return BACKBONE_LABEL.get(name, name)

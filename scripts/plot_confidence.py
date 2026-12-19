@@ -26,13 +26,14 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from drivetrust3d.eval.benchmark_pixels import benchmark_runs, load_benchmark_pixels, slice_panels  # noqa: E402
+from drivetrust3d.eval.benchmark_pixels import backbone_label, benchmark_runs, load_benchmark_pixels, slice_panels  # noqa: E402
 from drivetrust3d.eval.depth import ALIGNMENTS  # noqa: E402
 from drivetrust3d.eval.plot_style import ALIGNMENT_LABEL, RC, TEXT, TEXT_2, group_colors, style_axes  # noqa: E402
 from drivetrust3d.eval.uncertainty import assign_bins, confidence_bin_edges  # noqa: E402
 
 N_BINS = 10
 MIN_PIXELS_PER_BIN = 200  # bins with fewer pixels are not drawn
+MIN_FLOOR_SHARE = 0.01  # shade the tied-at-minimum region only when it is this large
 
 
 def spearman(x: np.ndarray, y: np.ndarray) -> float:
@@ -51,6 +52,7 @@ def main() -> None:
     args = p.parse_args()
 
     bench_dirs, bench, data_label = benchmark_runs(REPO_ROOT, args.config, args.bench_dir)
+    model = backbone_label(REPO_ROOT, args.config)
     a = args.alignment
 
     px = load_benchmark_pixels(bench_dirs, a)
@@ -62,7 +64,8 @@ def main() -> None:
     share = np.bincount(bin_of, minlength=n_bins) / len(conf)
     bin_mid = 100 * (np.cumsum(share) - share / 2)  # percentile at the middle of each bin
     top = conf >= np.quantile(conf, 0.8)
-    floor_share = float((conf == conf.min()).mean())
+    floor = float(conf.min())
+    floor_share = float((conf == floor).mean())
     panels = slice_panels(px)
 
     stats = {}
@@ -84,14 +87,14 @@ def main() -> None:
 
     n_frames = len(px.frames)
     png = bench / f"confidence_vs_error_{a}.png"
-    draw(panels, stats, a, data_label, n_frames, len(err), bin_mid, floor_share, png)
+    draw(panels, stats, a, model, data_label, n_frames, len(err), bin_mid, floor_share, png)
     md = bench / f"confidence_{a}.md"
-    md.write_text(render_tables(panels, stats, a, n_frames, len(err), share, floor_share))
+    md.write_text(render_tables(panels, stats, a, model, n_frames, len(err), share, floor, floor_share))
     print(md.read_text())
     print(f"Wrote {png}\nWrote {md}")
 
 
-def draw(panels, stats, alignment, data_label, n_frames, n_pixels, bin_mid, floor_share, out: Path) -> None:
+def draw(panels, stats, alignment, model, data_label, n_frames, n_pixels, bin_mid, floor_share, out: Path) -> None:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -109,10 +112,11 @@ def draw(panels, stats, alignment, data_label, n_frames, n_pixels, bin_mid, floo
             n, y = zip(*stats[name]["bins"])
             y = np.where(np.array(n) >= MIN_PIXELS_PER_BIN, y, np.nan)
             ax.plot(x, y, color=color, lw=2, marker="o", ms=6, mec="white", mew=1.5, label=name, zorder=3)
-        ax.axvspan(0, 100 * floor_share, color="#f3f3f3", zorder=0, lw=0)
+        if floor_share >= MIN_FLOOR_SHARE:
+            ax.axvspan(0, 100 * floor_share, color="#f3f3f3", zorder=0, lw=0)
         ax.set_xlim(0, 100)
         ax.set_xticks([0, 20, 40, 60, 80, 100])
-        ax.set_xlabel("VGGT confidence percentile (least → most confident)")
+        ax.set_xlabel(f"{model} confidence percentile (least → most confident)")
         style_axes(ax, title)
         ax.legend(frameon=False, loc="upper right", labelcolor=TEXT)
     for ax in axes[len(panels):]:
@@ -120,10 +124,11 @@ def draw(panels, stats, alignment, data_label, n_frames, n_pixels, bin_mid, floo
     for ax in axes[::ncols]:
         ax.set_ylabel("mean depth error (AbsRel)")
     axes[0].set_ylim(bottom=0)
-    axes[0].text(100 * floor_share / 2, 0.01, "confidence\nat its floor", ha="center", va="bottom",
-                 fontsize=8, color=TEXT_2, transform=axes[0].get_xaxis_transform())
+    if floor_share >= MIN_FLOOR_SHARE:
+        axes[0].text(100 * floor_share / 2, 0.01, "confidence\nat its floor", ha="center", va="bottom",
+                     fontsize=8, color=TEXT_2, transform=axes[0].get_xaxis_transform())
     fig.suptitle(
-        f"Does VGGT's confidence track its depth error?\n{data_label}, {n_frames} images, "
+        f"Does {model}'s confidence track its depth error?\n{data_label}, {n_frames} images, "
         f"{n_pixels / 1e6:.1f}M LiDAR pixels\nalignment: {ALIGNMENT_LABEL[alignment]}",
         x=0.01, ha="left", fontsize=11, color=TEXT,
     )
@@ -132,15 +137,15 @@ def draw(panels, stats, alignment, data_label, n_frames, n_pixels, bin_mid, floo
     plt.close(fig)
 
 
-def render_tables(panels, stats, alignment, n_frames, n_pixels, share, floor_share) -> str:
+def render_tables(panels, stats, alignment, model, n_frames, n_pixels, share, floor, floor_share) -> str:
     lines = [
         f"# Confidence vs depth error ({alignment})",
         "",
         f"{n_frames} images, {n_pixels:,} LiDAR pixels; alignment: {ALIGNMENT_LABEL[alignment]}. "
-        "Error is per-pixel AbsRel. Deciles of VGGT's depth confidence are shared across groups; "
+        f"Error is per-pixel AbsRel. Deciles of {model}'s depth confidence are shared across groups; "
         "\"top 20%\" means the two most confident deciles. Spearman is the rank correlation between "
         "confidence and accuracy (1 = confidence orders errors perfectly). "
-        f"{floor_share:.1%} of pixels have the minimum confidence (1.0), so bins are equal-count "
+        f"{floor_share:.1%} of pixels have the minimum confidence ({floor:.3g}), so bins are equal-count "
         "except where ties force a larger bin.",
         "",
         "| group | pixels | mean AbsRel | share in top 20% confidence | AbsRel in top 20% | Spearman |",

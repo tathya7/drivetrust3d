@@ -8,7 +8,7 @@ Reads outputs/benchmark/<experiment>/ from run_benchmark.py and writes, next to 
   uncertainty_<alignment>.json   the same numbers, for comparing methods later
   calibration_<alignment>.png    coverage vs nominal level per slice (on the diagonal = calibrated)
 
-Ranking and failure detection use VGGT's confidence as it is. Calibration needs intervals, so
+Ranking and failure detection use the backbone's confidence as it is. Calibration needs intervals, so
 confidence is mapped to error quantiles per confidence bin (drivetrust3d/eval/uncertainty.py),
 fitted on half the scenes and scored on the other half, then the other way round. A constant
 interval fitted the same way is the no-information baseline. See the module docstring for the
@@ -27,7 +27,7 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from drivetrust3d.eval.benchmark_pixels import benchmark_runs, load_benchmark_pixels, slice_panels  # noqa: E402
+from drivetrust3d.eval.benchmark_pixels import backbone_label, benchmark_runs, load_benchmark_pixels, slice_panels  # noqa: E402
 from drivetrust3d.eval.depth import ALIGNMENTS  # noqa: E402
 from drivetrust3d.eval.plot_style import ALIGNMENT_LABEL, RC, TEXT, TEXT_2, group_colors, style_axes  # noqa: E402
 from drivetrust3d.eval.uncertainty import (  # noqa: E402
@@ -106,6 +106,7 @@ def main() -> None:
     args = p.parse_args()
 
     bench_dirs, bench, data_label = benchmark_runs(REPO_ROOT, args.config, args.bench_dir)
+    model = backbone_label(REPO_ROOT, args.config)
     px = load_benchmark_pixels(bench_dirs, args.alignment)
     bench.mkdir(parents=True, exist_ok=True)
     abs_rel = np.abs(px.aligned - px.gt) / px.gt
@@ -113,7 +114,7 @@ def main() -> None:
     folds = scene_folds(px.frame_column("scene"), px.frame_column("night"))
     calib = {
         "constant": cross_fitted(px.conf, log_err, folds, n_bins=1),
-        "vggt": cross_fitted(px.conf, log_err, folds, n_bins=N_CALIBRATION_BINS),
+        "backbone": cross_fitted(px.conf, log_err, folds, n_bins=N_CALIBRATION_BINS),
     }
 
     panels = slice_panels(px)
@@ -125,7 +126,7 @@ def main() -> None:
     a = args.alignment
     meta = {"alignment": a, "images": len(px.frames), "pixels": len(px),
             "scenes": len(set(px.frame_column("scene"))), "levels": LEVELS.tolist(),
-            "calibration_bins": N_CALIBRATION_BINS}
+            "calibration_bins": N_CALIBRATION_BINS, "backbone": model}
     (bench / f"uncertainty_{a}.json").write_text(json.dumps({"meta": meta, "slices": results}, indent=1))
     md = render(results, meta)
     (bench / f"uncertainty_{a}.md").write_text(md)
@@ -136,7 +137,7 @@ def main() -> None:
 
 
 def draw_calibration(panels, results, data_label, meta, out: Path) -> None:
-    """Observed coverage of VGGT-derived intervals against their nominal level, per slice."""
+    """Observed coverage of confidence-derived intervals against their nominal level, per slice."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -153,7 +154,7 @@ def draw_calibration(panels, results, data_label, meta, out: Path) -> None:
         ax.plot([0, 100], [0, 100], color=TEXT_2, lw=1, ls=(0, (4, 3)), zorder=1,
                 label="calibrated (and all pixels)")
         for (name, _), color in zip(groups, group_colors(groups)):
-            cov = 100 * np.asarray(results[name]["vggt"]["coverage"])
+            cov = 100 * np.asarray(results[name]["backbone"]["coverage"])
             ax.plot(x, cov, color=color, lw=2, marker="o", ms=6, mec="white", mew=1.5, label=name, zorder=3)
         ax.set_xlim(0, 100)
         ax.set_ylim(0, 100)
@@ -168,7 +169,7 @@ def draw_calibration(panels, results, data_label, meta, out: Path) -> None:
     for ax in axes[::ncols]:
         ax.set_ylabel("LiDAR depths inside the interval (%)")
     fig.suptitle(
-        f"Intervals from VGGT's confidence, calibrated on all pixels: do they hold per slice?\n"
+        f"Intervals from {meta['backbone']}'s confidence, calibrated on all pixels: do they hold per slice?\n"
         f"{data_label}, {meta['images']} images, {meta['pixels'] / 1e6:.1f}M LiDAR pixels\n"
         f"alignment: {ALIGNMENT_LABEL[meta['alignment']]}\nIntervals fitted and scored on different scenes; "
         f"below the diagonal = overconfident.",
@@ -180,8 +181,9 @@ def draw_calibration(panels, results, data_label, meta, out: Path) -> None:
 
 
 def render(results: dict, meta: dict) -> str:
+    m = meta["backbone"]
     lines = [
-        f"# VGGT confidence as an uncertainty estimate ({meta['alignment']})",
+        f"# {meta['backbone']} confidence as an uncertainty estimate ({meta['alignment']})",
         "",
         f"{meta['scenes']} scenes, {meta['images']} images, {meta['pixels']:,} LiDAR pixels. "
         "A pixel fails when its depth is off by a factor of 1.25 or more (the complement of δ<1.25).",
@@ -204,16 +206,16 @@ def render(results: dict, meta: dict) -> str:
         "## Calibration of 90% intervals",
         "",
         "Intervals are fitted on half the scenes and scored on the other half (both ways), on "
-        "all pixels together. \"Constant\" gives every pixel the same interval; \"VGGT\" gives "
+        f"all pixels together. \"Constant\" gives every pixel the same interval; \"{m}\" gives "
         "each confidence bin its own. Coverage should be 90% in every slice. Width is the mean "
         "factor k such that LiDAR depth lies within [prediction / k, prediction × k]; at equal "
         "coverage, narrower is better. ECE is the mean |coverage - level| over levels 10%..90%.",
         "",
-        "| slice | coverage, constant | coverage, VGGT | width, constant | width, VGGT | ECE, constant | ECE, VGGT |",
+        f"| slice | coverage, constant | coverage, {m} | width, constant | width, {m} | ECE, constant | ECE, {m} |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for name, r in results.items():
-        c, v = r["constant"], r["vggt"]
+        c, v = r["constant"], r["backbone"]
         lines.append(f"| {name} | {c['coverage90']:.1%} | {v['coverage90']:.1%} | ×{c['width90']:.2f} | "
                      f"×{v['width90']:.2f} | {c['ece']:.3f} | {v['ece']:.3f} |")
     return "\n".join(lines) + "\n"
