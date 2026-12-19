@@ -6,6 +6,10 @@ Each file holds the BackboneOutput arrays plus a JSON `meta` record with the cli
 tokens, camera channels and the config and git commit that produced it, so any number in a
 results table can be traced back to code. Writes go to a temporary file first and are renamed
 into place, so an interrupted run never leaves a half-written clip that looks complete.
+
+World points and their confidence are stored as float16 (no metric reads them; they are kept for
+visualisation), which cuts a clip by a third; depth, depth confidence, poses and intrinsics keep
+full precision. load_clip returns float32 either way.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import numpy as np
 from drivetrust3d.backbones.base import BackboneOutput
 
 PathLike = Union[str, Path]
+HALF_PRECISION = ("world_points", "world_points_conf")
 
 
 def clip_path(cache_root: PathLike, backbone: str, dataset: str, scene: str, clip_id: str) -> Path:
@@ -33,7 +38,8 @@ def save_clip(path: PathLike, output: BackboneOutput, meta: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "wb") as f:
-        np.savez(f, meta=np.array(json.dumps(meta)), **output.arrays())
+        arrays = {k: v.astype(np.float16) if k in HALF_PRECISION else v for k, v in output.arrays().items()}
+        np.savez(f, meta=np.array(json.dumps(meta)), **arrays)
     os.replace(tmp, path)
 
 
@@ -41,6 +47,9 @@ def load_clip(path: PathLike) -> Tuple[BackboneOutput, dict]:
     with np.load(path) as data:
         meta = json.loads(str(data["meta"]))
         arrays = {k: data[k] for k in data.files if k != "meta"}
+    for k in HALF_PRECISION:
+        if k in arrays:
+            arrays[k] = arrays[k].astype(np.float32)
     return BackboneOutput(**arrays), meta
 
 

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from drivetrust3d.backbones.base import BackboneOutput
-from drivetrust3d.cache.clip_cache import clip_path, git_state, load_clip, save_clip
+from drivetrust3d.cache.clip_cache import HALF_PRECISION, clip_path, git_state, load_clip, save_clip
 from drivetrust3d.data.clips import CLIP_CAMERA_ORDER, make_clip, scene_clip_starts
 
 
@@ -51,7 +51,10 @@ def test_cache_round_trip(tmp_path):
     assert loaded_meta == meta
     assert loaded.image_size == (5, 4)
     for name, arr in out.arrays().items():
-        np.testing.assert_array_equal(getattr(loaded, name), arr)
+        if name in HALF_PRECISION:  # stored as float16, returned as float32
+            np.testing.assert_allclose(getattr(loaded, name), arr, rtol=1e-3, atol=1e-3)
+        else:
+            np.testing.assert_array_equal(getattr(loaded, name), arr)
         assert getattr(loaded, name).dtype == arr.dtype
 
 
