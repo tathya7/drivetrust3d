@@ -91,7 +91,7 @@ def main() -> None:
             "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         save_clip(out, output, meta)
-        print(f"[{i}/{len(jobs)}] {clip.clip_id}: {len(clip.images)} frames in {time.time() - t:.1f} s -> {out.relative_to(cache_root)}")
+        print(f"[{i}/{len(jobs)}] {clip.clip_id}: {len(clip.images)} frames in {time.time() - t:.1f} s -> {out.relative_to(cache_root)}", flush=True)
 
 
 if __name__ == "__main__":
