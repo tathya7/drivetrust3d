@@ -21,6 +21,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from drivetrust3d.backbones import load_backbone  # noqa: E402
 from drivetrust3d.cache.clip_cache import clip_path, git_state, save_clip  # noqa: E402
 from drivetrust3d.data.sources import open_source  # noqa: E402
 
@@ -28,22 +29,6 @@ from drivetrust3d.data.sources import open_source  # noqa: E402
 def resolve(path) -> Path:
     path = Path(path)
     return path if path.is_absolute() else REPO_ROOT / path
-
-
-def load_backbone(cfg: dict, device: str):
-    if cfg["name"] == "vggt":
-        from drivetrust3d.backbones.vggt import VGGTBackbone
-
-        return VGGTBackbone(cfg.get("checkpoint", "facebook/VGGT-1B"), device=device)
-    if cfg["name"] in ("pi3", "pi3x"):
-        from drivetrust3d.backbones.pi3 import Pi3Backbone
-
-        default = "yyfz233/Pi3X" if cfg["name"] == "pi3x" else "yyfz233/Pi3"
-        backbone = Pi3Backbone(cfg.get("checkpoint", default), device=device)
-        if backbone.name != cfg["name"]:
-            raise ValueError(f"backbone name {cfg['name']!r} does not match checkpoint {backbone.checkpoint!r}")
-        return backbone
-    raise ValueError(f"Unknown backbone {cfg['name']!r}")
 
 
 def main() -> None:

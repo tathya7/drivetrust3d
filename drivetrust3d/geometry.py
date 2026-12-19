@@ -89,3 +89,25 @@ def resize_intrinsics(K: np.ndarray, src_size: Size, dst_size: Size) -> np.ndarr
     K2[0, 2] = (K[0, 2] + 0.5) * sx - 0.5
     K2[1, 2] = (K[1, 2] + 0.5) * sy - 0.5
     return K2
+
+
+def centre_crop_box(size: Size, zoom: float, multiple: int = 16) -> Tuple[int, int, int, int]:
+    """(x0, y0, width, height) of a centred crop that narrows the field of view by `zoom`.
+
+    The crop keeps the image's aspect ratio exactly (width a multiple of `multiple`, height
+    following from it when the aspect allows, e.g. 16:9), so a backbone resizes it to the same
+    input size as the full image and its focal length in input pixels grows by about `zoom`.
+    """
+    W, H = size
+    w = max(multiple, int(round(W / zoom / multiple)) * multiple)
+    h = int(round(w * H / W))
+    return (W - w) // 2, (H - h) // 2, w, h
+
+
+def crop_intrinsics(K: np.ndarray, box: Sequence[int]) -> np.ndarray:
+    """Intrinsics of the sub-image box = (x0, y0, width, height): the principal point moves."""
+    x0, y0 = box[0], box[1]
+    K2 = np.array(K, dtype=np.float64, copy=True)
+    K2[0, 2] -= x0
+    K2[1, 2] -= y0
+    return K2

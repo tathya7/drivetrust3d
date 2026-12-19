@@ -44,3 +44,17 @@ def test_resize_intrinsics_matches_resampled_pixels():
     uv2 = (K2 @ p)[:2] / p[2]
     expected = (uv + 0.5) * np.array(dst) / np.array(src) - 0.5
     np.testing.assert_allclose(uv2, expected)
+
+
+def test_centre_crop_keeps_aspect_and_narrows_the_view():
+    from drivetrust3d.geometry import centre_crop_box, crop_intrinsics
+
+    x0, y0, w, h = centre_crop_box((1600, 900), 1.5)
+    assert w % 16 == 0 and w * 900 == h * 1600  # 16:9 exactly
+    assert abs(1600 / w - 1.5) < 0.02
+    assert (x0, y0) == ((1600 - w) // 2, (900 - h) // 2)
+    K = np.array([[1266.0, 0, 816.3], [0, 1266.0, 491.5], [0, 0, 1]])
+    Kc = crop_intrinsics(K, (x0, y0, w, h))
+    # A point on the optical axis lands on the same scene point in both images.
+    assert Kc[0, 2] == K[0, 2] - x0 and Kc[1, 2] == K[1, 2] - y0 and Kc[0, 0] == K[0, 0]
+    assert centre_crop_box((1600, 900), 1.0) == (0, 0, 1600, 900)
