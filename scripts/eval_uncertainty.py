@@ -23,12 +23,11 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from drivetrust3d.eval.benchmark_pixels import load_benchmark_pixels, slice_panels  # noqa: E402
+from drivetrust3d.eval.benchmark_pixels import benchmark_runs, load_benchmark_pixels, slice_panels  # noqa: E402
 from drivetrust3d.eval.depth import ALIGNMENTS  # noqa: E402
 from drivetrust3d.eval.plot_style import ALIGNMENT_LABEL, RC, TEXT, TEXT_2, group_colors, style_axes  # noqa: E402
 from drivetrust3d.eval.uncertainty import (  # noqa: E402
@@ -99,16 +98,16 @@ def slice_metrics(mask, abs_rel, log_err, conf, calib) -> dict:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--config", type=Path, required=True, help="experiment YAML (names the benchmark folder)")
+    p.add_argument("--config", type=Path, nargs="+", required=True,
+                   help="experiment YAML(s); several are pooled, e.g. a day and a night blob")
     p.add_argument("--alignment", choices=ALIGNMENTS, default="clip_scale")
-    p.add_argument("--bench-dir", type=Path, help="default outputs/benchmark/<experiment>")
+    p.add_argument("--bench-dir", type=Path, nargs="+", default=[],
+                   help="default outputs/benchmark/<experiment>, one per config")
     args = p.parse_args()
 
-    bench = args.bench_dir or REPO_ROOT / "outputs/benchmark" / args.config.stem
-    exp_path = args.config if args.config.is_absolute() else REPO_ROOT / args.config
-    ds_path = Path(yaml.safe_load(exp_path.read_text())["dataset"])
-    ds = yaml.safe_load((ds_path if ds_path.is_absolute() else REPO_ROOT / ds_path).read_text())
-    px = load_benchmark_pixels(bench, args.alignment)
+    bench_dirs, bench, data_label = benchmark_runs(REPO_ROOT, args.config, args.bench_dir)
+    px = load_benchmark_pixels(bench_dirs, args.alignment)
+    bench.mkdir(parents=True, exist_ok=True)
     abs_rel = np.abs(px.aligned - px.gt) / px.gt
     log_err = log_ratio_error(px.aligned, px.gt)
     folds = scene_folds(px.frame_column("scene"), px.frame_column("night"))
@@ -131,7 +130,7 @@ def main() -> None:
     md = render(results, meta)
     (bench / f"uncertainty_{a}.md").write_text(md)
     png = bench / f"calibration_{a}.png"
-    draw_calibration(panels, results, f"nuScenes {ds['version']}", meta, png)
+    draw_calibration(panels, results, data_label, meta, png)
     print(md)
     print(f"Wrote {bench / f'uncertainty_{a}.md'}\nWrote {bench / f'uncertainty_{a}.json'}\nWrote {png}")
 

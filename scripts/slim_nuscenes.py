@@ -8,7 +8,11 @@ the benchmark uses keyframes only. This script loads one table at a time, keeps 
 keyframe files all exist, and writes the trimmed tables to <dataroot>/<out-version>/, which the
 loader opens like any release: NuScenes(dataroot, "v1.0-trainval-part01").
 
-Rerun it after downloading more blobs; it rescans the files on disk.
+Rerun it after downloading more blobs; it rescans the files on disk. To index a new blob on its
+own, so earlier indexes and their caches stay as they are, exclude the scenes already indexed:
+
+    python scripts/slim_nuscenes.py --dataroot data/nuscenes-trainval --out-version v1.0-trainval-part10 \\
+        --exclude-version v1.0-trainval-part01
 """
 
 from __future__ import annotations
@@ -35,6 +39,8 @@ def main() -> None:
     p.add_argument("--dataroot", type=Path, required=True)
     p.add_argument("--version", default="v1.0-trainval")
     p.add_argument("--out-version", required=True)
+    p.add_argument("--exclude-version", nargs="*", default=[],
+                   help="slim indexes whose scenes to leave out, e.g. v1.0-trainval-part01")
     args = p.parse_args()
 
     src = args.dataroot / args.version
@@ -43,7 +49,13 @@ def main() -> None:
         raise SystemExit("--out-version must differ from --version")
     print(f"Reading {src}")
 
-    scenes = load(src, "scene")
+    excluded = set()
+    for v in args.exclude_version:
+        with open(args.dataroot / v / "scene.json") as f:
+            excluded |= {s["token"] for s in json.load(f)}
+    scenes = [s for s in load(src, "scene") if s["token"] not in excluded]
+    if excluded:
+        print(f"  leaving out {len(excluded)} scenes already in {', '.join(args.exclude_version)}")
     samples = load(src, "sample")
 
     # Keyframe sample_data only; this is the largest table, so drop the rest straight away.

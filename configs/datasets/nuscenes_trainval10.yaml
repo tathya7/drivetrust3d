@@ -1,0 +1,10 @@
+# nuScenes v1.0-trainval, file blob 10 only (mostly night scenes, some rain),
+# keyframes only. Build the index once, after extracting the blob, with:
+#   python scripts/slim_nuscenes.py --dataroot data/nuscenes-trainval --out-version v1.0-trainval-part10
+#       --exclude-version v1.0-trainval-part01
+name: nuscenes_trainval10
+version: v1.0-trainval-part10
+dataroot: data/nuscenes-trainval
+cameras: [CAM_FRONT_LEFT, CAM_FRONT, CAM_FRONT_RIGHT, CAM_BACK_LEFT, CAM_BACK, CAM_BACK_RIGHT]
+lidar: LIDAR_TOP
+min_depth: 1.0

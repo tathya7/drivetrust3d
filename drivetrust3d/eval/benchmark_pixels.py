@@ -9,7 +9,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -39,15 +39,31 @@ class BenchmarkPixels:
         return np.array([f[name] for f in self.frames])[self.frame_id]
 
 
-def load_benchmark_pixels(bench_dir: Path, alignment: str) -> BenchmarkPixels:
-    px = np.load(Path(bench_dir) / "pixels.npz")
-    with open(Path(bench_dir) / "frames.csv") as f:
-        frames = list(csv.DictReader(f))
-    scale = np.array([float(f[f"{alignment}/scale"]) for f in frames])
-    shift = np.array([float(f[f"{alignment}/shift"]) for f in frames])
-    fid = px["frame_id"]
-    aligned = np.maximum(scale[fid] * px["pred"] + shift[fid], MIN_ALIGNED_DEPTH)
-    return BenchmarkPixels(frames, fid, px["gt"].astype(np.float64), aligned, px["conf"], px["motion"])
+def load_benchmark_pixels(bench_dirs: Union[Path, Sequence[Path]], alignment: str) -> BenchmarkPixels:
+    """One benchmark folder, or several pooled (e.g. a day blob and a night blob of nuScenes).
+
+    Pooled folders must not share scenes: nuScenes-mini's scenes also appear in trainval.
+    """
+    if isinstance(bench_dirs, (str, Path)):
+        bench_dirs = [bench_dirs]
+    frames, parts, seen = [], [], {}
+    for d in map(Path, bench_dirs):
+        px = np.load(d / "pixels.npz")
+        with open(d / "frames.csv") as f:
+            rows = list(csv.DictReader(f))
+        for scene in {r["scene"] for r in rows}:
+            if scene in seen:
+                raise ValueError(f"{scene} is in both {seen[scene]} and {d}; pooled runs must not overlap")
+            seen[scene] = d
+        scale = np.array([float(f[f"{alignment}/scale"]) for f in rows])
+        shift = np.array([float(f[f"{alignment}/shift"]) for f in rows])
+        fid = px["frame_id"]
+        parts.append((fid + len(frames), px["gt"].astype(np.float64),
+                      np.maximum(scale[fid] * px["pred"] + shift[fid], MIN_ALIGNED_DEPTH),
+                      px["conf"], px["motion"]))
+        frames += rows
+    fid, gt, aligned, conf, motion = (np.concatenate(a) for a in zip(*parts))
+    return BenchmarkPixels(frames, fid, gt, aligned, conf, motion)
 
 
 def slice_panels(px: BenchmarkPixels) -> List[Panel]:
@@ -58,6 +74,7 @@ def slice_panels(px: BenchmarkPixels) -> List[Panel]:
     """
     is_back = px.frame_column("channel") == "CAM_BACK"
     is_night = px.frame_column("night") == "True"
+    is_rain = px.frame_column("rain") == "True"
     panels: List[Panel] = [
         ("Moving objects", [
             ("background", px.motion == BACKGROUND),
@@ -72,9 +89,35 @@ def slice_panels(px: BenchmarkPixels) -> List[Panel]:
             ("day", ~is_night),
             ("night", is_night),
         ]),
+        ("Rain", [
+            ("dry", ~is_rain),
+            ("rain", is_rain),
+        ]),
         ("LiDAR distance", [
             (f"{lo:.0f}–{hi:.0f} m", (px.gt > lo) & (px.gt <= hi)) for lo, hi in DISTANCE_BANDS
         ]),
     ]
     panels = [(t, [g for g in gs if g[1].any()]) for t, gs in panels]
     return [(t, gs) for t, gs in panels if len(gs) >= 2]
+
+
+def benchmark_runs(repo_root: Path, configs: Sequence[Path], bench_dirs: Sequence[Path] = ()):
+    """Resolve experiment configs to (benchmark folders, output folder, dataset label).
+
+    One config writes next to its own benchmark; several write to a pooled folder named after
+    all of them, e.g. outputs/benchmark/vggt_nuscenes_trainval01+vggt_nuscenes_trainval10.
+    """
+    import yaml
+
+    def resolve(path) -> Path:
+        path = Path(path)
+        return path if path.is_absolute() else repo_root / path
+
+    versions = []
+    for c in configs:
+        ds = yaml.safe_load(resolve(yaml.safe_load(resolve(c).read_text())["dataset"]).read_text())
+        versions.append(ds["version"])
+    stems = [Path(c).stem for c in configs]
+    dirs = [Path(d) for d in bench_dirs] or [repo_root / "outputs/benchmark" / s for s in stems]
+    out = dirs[0] if len(dirs) == 1 else repo_root / "outputs/benchmark" / "+".join(stems)
+    return dirs, out, "nuScenes " + " + ".join(versions)
