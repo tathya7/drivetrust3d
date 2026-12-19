@@ -169,8 +169,8 @@ def draw_calibration(panels, results, data_label, meta, out: Path) -> None:
         ax.set_ylabel("LiDAR depths inside the interval (%)")
     fig.suptitle(
         f"Intervals from VGGT's confidence, calibrated on all pixels: do they hold per slice?\n"
-        f"{data_label}, {meta['images']} images, {meta['pixels'] / 1e6:.1f}M LiDAR pixels; "
-        f"{ALIGNMENT_LABEL[meta['alignment']]}.\nIntervals fitted and scored on different scenes; "
+        f"{data_label}, {meta['images']} images, {meta['pixels'] / 1e6:.1f}M LiDAR pixels\n"
+        f"alignment: {ALIGNMENT_LABEL[meta['alignment']]}\nIntervals fitted and scored on different scenes; "
         f"below the diagonal = overconfident.",
         x=0.01, ha="left", fontsize=11, color=TEXT,
     )

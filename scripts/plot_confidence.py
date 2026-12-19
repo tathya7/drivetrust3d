@@ -124,7 +124,7 @@ def draw(panels, stats, alignment, data_label, n_frames, n_pixels, bin_mid, floo
                  fontsize=8, color=TEXT_2, transform=axes[0].get_xaxis_transform())
     fig.suptitle(
         f"Does VGGT's confidence track its depth error?\n{data_label}, {n_frames} images, "
-        f"{n_pixels / 1e6:.1f}M LiDAR pixels; alignment: {ALIGNMENT_LABEL[alignment]}",
+        f"{n_pixels / 1e6:.1f}M LiDAR pixels\nalignment: {ALIGNMENT_LABEL[alignment]}",
         x=0.01, ha="left", fontsize=11, color=TEXT,
     )
     out.parent.mkdir(parents=True, exist_ok=True)
