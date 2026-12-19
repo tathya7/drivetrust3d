@@ -28,10 +28,32 @@ def test_preprocess_matches_vggt_loader(fake_nuscenes):
     from drivetrust3d.backbones.vggt import preprocess
 
     paths = [f.image_path for f in fake_nuscenes.get_sample("s0").cameras.values()]
-    ours = preprocess(paths)
+    ours, boxes = preprocess(paths)
     theirs = load_fn.load_and_preprocess_images([str(p) for p in paths], mode="crop")
     assert ours.shape == theirs.shape == (6, 3, *input_size(WIDTH, HEIGHT)[::-1])
     assert torch.allclose(ours, theirs, atol=1e-6)
+    assert (boxes == [0, 0, *input_size(WIDTH, HEIGHT)]).all()
+
+
+def test_preprocess_pads_mixed_sizes_like_vggt_loader(tmp_path):
+    """Waymo's front (3:2) and side (about 2.17:1) images share one clip."""
+    torch = pytest.importorskip("torch")
+    load_fn = pytest.importorskip("vggt.utils.load_fn")
+    from PIL import Image
+
+    from drivetrust3d.backbones.vggt import preprocess
+
+    rng = np.random.default_rng(0)
+    paths = []
+    for i, (w, h) in enumerate([(1036, 700), (1036, 476), (1036, 700)]):
+        paths.append(tmp_path / f"{i}.png")
+        Image.fromarray(rng.integers(0, 255, (h, w, 3), dtype=np.uint8)).save(paths[-1])
+    ours, boxes = preprocess(paths)
+    theirs = load_fn.load_and_preprocess_images([str(p) for p in paths], mode="crop")
+    assert ours.shape == theirs.shape == (3, 3, 350, 518)
+    assert torch.allclose(ours, theirs, atol=1e-6)
+    np.testing.assert_array_equal(boxes, [[0, 0, 518, 350], [0, 56, 518, 238], [0, 0, 518, 350]])
+    assert (ours[1, :, :56] == 1).all() and (ours[1, :, 56 + 238:] == 1).all()  # white padding
 
 
 def test_to_output_shapes_and_pose_convention():

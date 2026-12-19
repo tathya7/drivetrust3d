@@ -3,6 +3,7 @@
     python scripts/extract_features.py --config configs/experiments/vggt_nuscenes_mini.yaml --max-clips 1
     python scripts/extract_features.py --config configs/experiments/vggt_nuscenes_mini.yaml --scenes scene-1077
     python scripts/extract_features.py ... --dataroot /kaggle/input/nuscenes-mini --cache-root /kaggle/working/cache
+    python scripts/extract_features.py --config configs/experiments/vggt_waymo_val.yaml
 
 Clips already in the cache are skipped, so an interrupted run resumes where it stopped.
 """
@@ -21,8 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from drivetrust3d.cache.clip_cache import clip_path, git_state, save_clip  # noqa: E402
-from drivetrust3d.data.clips import make_clip, scene_clip_starts  # noqa: E402
-from drivetrust3d.data.nuscenes import NuScenes  # noqa: E402
+from drivetrust3d.data.sources import open_source  # noqa: E402
 
 
 def resolve(path) -> Path:
@@ -55,11 +55,11 @@ def main() -> None:
     cache_root = args.cache_root.resolve() if args.cache_root else resolve(exp["cache_root"])
     clips_cfg = exp["clips"]
 
-    nusc = NuScenes(dataroot, ds["version"])
-    scenes = args.scenes or nusc.scene_names
+    source = open_source(ds, dataroot)
+    scenes = args.scenes or source.scenes()
     jobs = []
     for scene in scenes:
-        for start in scene_clip_starts(nusc, scene, clips_cfg["num_steps"], clips_cfg["stride"], clips_cfg["clip_stride"]):
+        for start in source.clip_starts(scene, clips_cfg):
             out = clip_path(cache_root, exp["backbone"]["name"], ds["name"], scene, f"{scene}_{start:03d}")
             if args.overwrite or not out.exists():
                 jobs.append((scene, start, out))
@@ -77,27 +77,28 @@ def main() -> None:
     print(f"Loaded {backbone.describe()} in {time.time() - t0:.0f} s")
 
     for i, (scene, start, out) in enumerate(jobs, 1):
-        clip = make_clip(nusc, scene, start, clips_cfg["num_steps"], clips_cfg["stride"])
         t = time.time()
-        output = backbone.predict([f.image_path for f in clip.frames])
+        clip = source.clip(scene, start, clips_cfg)
+        output = backbone.predict(clip.images)
         meta = {
             "clip_id": clip.clip_id,
             "scene": scene,
             "dataset": ds["name"],
             "version": ds["version"],
             "start": start,
-            "sample_tokens": [s.token for s in clip.samples],
+            **clip.meta,
             "channels": clip.channels,
             "steps": clip.steps,
             "image_size": list(output.image_size),
-            "source_size": [clip.frames[0].width, clip.frames[0].height],
+            "source_size": list(clip.source_sizes[0]),
+            "source_sizes": [list(s) for s in clip.source_sizes],
             "backbone": backbone.describe(),
             "experiment": exp,
             "git": git,
             "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         save_clip(out, output, meta)
-        print(f"[{i}/{len(jobs)}] {clip.clip_id}: {len(clip)} frames in {time.time() - t:.1f} s -> {out.relative_to(cache_root)}")
+        print(f"[{i}/{len(jobs)}] {clip.clip_id}: {len(clip.images)} frames in {time.time() - t:.1f} s -> {out.relative_to(cache_root)}")
 
 
 if __name__ == "__main__":

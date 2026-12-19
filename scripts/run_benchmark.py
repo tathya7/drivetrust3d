@@ -25,11 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from drivetrust3d.cache.clip_cache import git_state, load_clip  # noqa: E402
-from drivetrust3d.data.nuscenes import NuScenes  # noqa: E402
+from drivetrust3d.data.sources import open_source  # noqa: E402
 from drivetrust3d.eval.depth import ALIGNMENTS, evaluate_clip, valid_mask  # noqa: E402
-from drivetrust3d.geometry import transform_points  # noqa: E402
-from drivetrust3d.gt.lidar_projection import project_lidar  # noqa: E402
-from drivetrust3d.gt.motion import motion_labels  # noqa: E402
 
 METRICS = ("abs_rel", "delta1", "rmse")
 
@@ -58,27 +55,16 @@ def main() -> None:
     clip_files = sorted((cache_root / exp["backbone"]["name"] / ds["name"]).glob("*/*.npz"))
     if not clip_files:
         sys.exit(f"No cached clips under {cache_root}; run scripts/extract_features.py first")
-    nusc = NuScenes(dataroot, ds["version"])
+    source = open_source(ds, dataroot)
 
     frames, pixels = [], defaultdict(list)
     commits = set()
     for k, path in enumerate(clip_files, 1):
         output, meta = load_clip(path)
         commits.add((meta["git"]["commit"], meta["git"]["dirty"]))
-        samples = [nusc.get_sample(t) for t in meta["sample_tokens"]]
-        lidar_points = [s.lidar.load_points() for s in samples]
-        point_labels = [
-            motion_labels(transform_points(s.lidar.lidar_to_global, pts), nusc.annotations(s.token))
-            for s, pts in zip(samples, lidar_points)
-        ]
-        cond = nusc.scene_conditions(meta["scene"])
-
-        projections = [
-            project_lidar(samples[step].lidar, samples[step].cameras[ch], lidar_points[step],
-                          min_depth=min_depth, image_size=output.image_size)
-            for step, ch in zip(meta["steps"], meta["channels"])
-        ]
-        gt = np.stack([pr.depth_map for pr in projections])
+        cond = source.conditions(meta["scene"])
+        truth = source.ground_truth(meta, output.image_size, output.content_boxes(), min_depth)
+        gt = np.stack([t.depth for t in truth])
         rows = evaluate_clip(output.depth, gt, min_depth, max_depth)
 
         for i, row in enumerate(rows):
@@ -96,7 +82,7 @@ def main() -> None:
             pixels["pred"].append(output.depth[i][m])
             pixels["gt"].append(gt[i][m])
             pixels["conf"].append(output.depth_conf[i][m])
-            pixels["motion"].append(point_labels[meta["steps"][i]][projections[i].index_map[m]])
+            pixels["motion"].append(truth[i].motion[m])
         print(f"[{k}/{len(clip_files)}] {meta['clip_id']}: clip_scale AbsRel "
               f"{np.nanmean([r['clip_scale/abs_rel'] for r in rows]):.3f}")
 
@@ -107,7 +93,7 @@ def main() -> None:
         writer.writerows(frames)
     np.savez_compressed(out_dir / "pixels.npz", **{k: np.concatenate(v) for k, v in pixels.items()})
 
-    summary = render_summary(frames, exp, ds, commits, git_state(REPO_ROOT), exp_path)
+    summary = render_summary(frames, exp, ds, commits, git_state(REPO_ROOT), exp_path, source.camera_order)
     (out_dir / "summary.md").write_text(summary)
     print("\n" + summary)
     print(f"Wrote {out_dir}")
@@ -123,7 +109,7 @@ def group_means(frames, key) -> dict:
             for g, rs in groups.items()}
 
 
-def render_summary(frames, exp, ds, commits, git_now, exp_path) -> str:
+def render_summary(frames, exp, ds, commits, git_now, exp_path, camera_order) -> str:
     header = "| | frames | " + " | ".join(f"{a} AbsRel | {a} δ<1.25" for a in ALIGNMENTS) + " |"
     sep = "|---|---:|" + "---:|---:|" * len(ALIGNMENTS)
 
@@ -136,8 +122,6 @@ def render_summary(frames, exp, ds, commits, git_now, exp_path) -> str:
             cells = " | ".join(f"{m[f'{a}/abs_rel']:.3f} | {m[f'{a}/delta1']:.3f}" for a in ALIGNMENTS)
             lines.append(f"| {g} | {n} | {cells} |")
         return "\n".join(lines)
-
-    from drivetrust3d.data.clips import CLIP_CAMERA_ORDER
 
     n_clips = len({f["clip_id"] for f in frames})
     commit_note = ", ".join(f"{c[:7] if c else 'none'}{' (dirty)' if d else ''}" for c, d in sorted(commits, key=str))
@@ -164,7 +148,7 @@ def render_summary(frames, exp, ds, commits, git_now, exp_path) -> str:
         "",
         "## By camera",
         "",
-        table(group_means(frames, lambda f: f["channel"]), list(CLIP_CAMERA_ORDER)),
+        table(group_means(frames, lambda f: f["channel"]), list(camera_order)),
         "",
     ])
 

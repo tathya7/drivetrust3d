@@ -7,6 +7,11 @@ Preprocessing reproduces VGGT's own `load_and_preprocess_images(mode="crop")`: w
 and height keeps the aspect ratio rounded to a multiple of 14 (nuScenes 1600x900 -> 518x294),
 resized with bicubic filtering and scaled to [0, 1]. Images whose resized height would exceed 518
 are refused rather than cropped, so ground truth only ever needs a resize, never a crop.
+
+A clip that mixes image sizes (Waymo: 1920x1280 front cameras, 1920x886 side cameras) is padded
+the way VGGT's loader pads it: smaller images are centred on a white canvas of the largest
+size. The output records where each image sits (BackboneOutput.content_box), so ground truth
+is projected at the image's resized size and placed at that offset; padding is never scored.
 """
 
 from __future__ import annotations
@@ -37,21 +42,26 @@ def input_size(width: int, height: int) -> Tuple[int, int]:
 
 
 def preprocess(images: Sequence[ImageLike]):
-    """(S, 3, H, W) float32 tensor in [0, 1], identical to VGGT's own loader for landscape images."""
+    """(S, 3, H, W) float32 tensor in [0, 1], identical to VGGT's own loader for landscape images,
+    and (S, 4) int content boxes: x0, y0, width, height of each image inside the padded input."""
     import torch
     from PIL import Image
 
-    tensors, sizes = [], set()
+    tensors = []
     for image in images:
         img = Image.fromarray(image) if isinstance(image, np.ndarray) else Image.open(image)
-        img = img.convert("RGB")
-        size = input_size(*img.size)
-        sizes.add(size)
-        img = img.resize(size, Image.Resampling.BICUBIC)
+        img = img.convert("RGB").resize(input_size(*img.size), Image.Resampling.BICUBIC)
         tensors.append(torch.from_numpy(np.asarray(img, dtype=np.float32) / 255.0).permute(2, 0, 1))
-    if len(sizes) != 1:
-        raise ValueError(f"All images in a clip must share one input size, got {sorted(sizes)}")
-    return torch.stack(tensors)
+    H = max(t.shape[1] for t in tensors)
+    W = max(t.shape[2] for t in tensors)
+    boxes = np.zeros((len(tensors), 4), dtype=np.int64)
+    for i, t in enumerate(tensors):
+        h, w = t.shape[1:]
+        top, left = (H - h) // 2, (W - w) // 2
+        boxes[i] = left, top, w, h
+        if (h, w) != (H, W):
+            tensors[i] = torch.nn.functional.pad(t, (left, W - w - left, top, H - h - top), value=1.0)
+    return torch.stack(tensors), boxes
 
 
 def pick_device(device: str = "auto") -> str:
@@ -97,12 +107,16 @@ class VGGTBackbone:
         """Run on one clip; frame 0 defines the world frame."""
         import torch
 
-        batch = preprocess(images).to(self.device)
+        batch, boxes = preprocess(images)
+        batch = batch.to(self.device)
         with torch.inference_mode(), torch.autocast(
             device_type=self.device.split(":")[0], dtype=self.dtype, enabled=self.dtype != torch.float32
         ):
             predictions = self.model(batch)
-        return to_output(predictions, image_hw=tuple(batch.shape[-2:]))
+        out = to_output(predictions, image_hw=tuple(batch.shape[-2:]))
+        if (boxes[:, 2:] != out.image_size).any():
+            out.content_box = boxes
+        return out
 
 
 def to_output(predictions: dict, image_hw: Tuple[int, int]) -> BackboneOutput:

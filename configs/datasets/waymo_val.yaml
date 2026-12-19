@@ -1,0 +1,8 @@
+# Waymo Open Dataset v2.0.1, validation split (parquet components; see README "Waymo").
+# 5 cameras, all about 50 degrees wide: a same-lens control for nuScenes' wide CAM_BACK.
+name: waymo_v2_val
+format: waymo
+version: v2.0.1-validation
+label: Waymo v2.0.1 val
+dataroot: data/waymo/v2.0.1/validation
+min_depth: 1.0

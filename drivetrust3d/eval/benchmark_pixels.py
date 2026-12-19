@@ -113,11 +113,13 @@ def benchmark_runs(repo_root: Path, configs: Sequence[Path], bench_dirs: Sequenc
         path = Path(path)
         return path if path.is_absolute() else repo_root / path
 
-    versions = []
+    labels = []
     for c in configs:
         ds = yaml.safe_load(resolve(yaml.safe_load(resolve(c).read_text())["dataset"]).read_text())
-        versions.append(ds["version"])
+        labels.append(ds.get("label") or f"nuScenes {ds['version']}")
     stems = [Path(c).stem for c in configs]
     dirs = [Path(d) for d in bench_dirs] or [repo_root / "outputs/benchmark" / s for s in stems]
     out = dirs[0] if len(dirs) == 1 else repo_root / "outputs/benchmark" / "+".join(stems)
-    return dirs, out, "nuScenes " + " + ".join(versions)
+    if all(lb.startswith("nuScenes ") for lb in labels):  # "nuScenes v1 + v2", not "nuScenes v1 + nuScenes v2"
+        return dirs, out, "nuScenes " + " + ".join(lb[len("nuScenes "):] for lb in labels)
+    return dirs, out, " + ".join(labels)

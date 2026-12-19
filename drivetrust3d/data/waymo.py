@@ -243,10 +243,11 @@ class WaymoSegment:
         return {"extrinsic": _mat(t[_col(c, "extrinsic.transform")][i]),
                 "inclinations": np.asarray(t[_col(c, "beam_inclination.values")][i])}
 
-    def cameras(self, timestamp: int) -> Dict[str, WaymoCamera]:
+    def cameras(self, timestamp: int, with_images: bool = True) -> Dict[str, WaymoCamera]:
+        """The five cameras at a frame; with_images=False skips the JPEGs (jpeg is then b"")."""
         c = "CameraImageComponent"
         rs = "rolling_shutter_params"
-        fields = ["image", "pose.transform", "pose_timestamp", f"{rs}.camera_trigger_time",
+        fields = (["image"] if with_images else []) + ["pose.transform", "pose_timestamp", f"{rs}.camera_trigger_time",
                   f"{rs}.camera_readout_done_time", f"{rs}.shutter"]
         fields += [f"velocity.{kind}_velocity.{ax}" for kind in ("linear", "angular") for ax in "xyz"]
         t = self._read("camera_image", ["key.camera_name"] + [_col(c, f) for f in fields],
@@ -258,7 +259,7 @@ class WaymoSegment:
             cal = self.camera_calibration[name]
             out[name] = WaymoCamera(
                 name, cal["camera_id"], cal["K"], cal["distortion"], cal["width"], cal["height"],
-                cal["cam_to_ego"], _mat(g("pose.transform")), timestamp, g("image"),
+                cal["cam_to_ego"], _mat(g("pose.transform")), timestamp, g("image") if with_images else b"",
                 readout=cal["readout"], pose_time=g("pose_timestamp"),
                 trigger_time=g(f"{rs}.camera_trigger_time"), readout_done_time=g(f"{rs}.camera_readout_done_time"),
                 shutter=g(f"{rs}.shutter"),

@@ -154,16 +154,33 @@ gcloud auth login
 gcloud storage ls gs://waymo_open_dataset_v_2_0_1/
 ```
 
-Each segment is split into components, one parquet file each. Download these nine for every
-segment into `data/waymo/v2.0.1/<split>/<component>/`: `camera_image`, `camera_calibration`,
-`lidar`, `lidar_calibration`, `lidar_pose`, `vehicle_pose`, `lidar_box`,
-`lidar_camera_projection` and `stats`. For example, for one validation segment:
+Each segment is split into components, one parquet file each, under
+`data/waymo/v2.0.1/<split>/<component>/`. The download script picks segments from the split's
+`stats` (every Night segment, then Day segments spread over Phoenix, San Francisco and other
+locations; Dawn/Dusk left out), writes the list to
+`configs/datasets/waymo_validation_segments.txt` and downloads the eight components the
+benchmark reads. 50 segments are about 29 GB; segments already on disk are kept, and a rerun
+skips files already there:
 
 ```bash
-SEG=10203656353524179475_7625_000_7645_000
-for c in camera_image camera_calibration lidar lidar_calibration lidar_pose vehicle_pose lidar_box lidar_camera_projection stats; do mkdir -p data/waymo/v2.0.1/validation/$c && gcloud storage cp gs://waymo_open_dataset_v_2_0_1/validation/$c/$SEG.parquet data/waymo/v2.0.1/validation/$c/; done
-python scripts/check_waymo_projection.py --segment $SEG
+python scripts/download_waymo.py --count 50 --dry-run
+python scripts/download_waymo.py --count 50
+python scripts/check_waymo_projection.py
 ```
+
+Then run VGGT and score it exactly as for nuScenes, with the Waymo config:
+
+```bash
+PYTORCH_ENABLE_MPS_FALLBACK=1 python scripts/extract_features.py --config configs/experiments/vggt_waymo_val.yaml
+python scripts/run_benchmark.py --config configs/experiments/vggt_waymo_val.yaml
+python scripts/eval_uncertainty.py --config configs/experiments/vggt_waymo_val.yaml
+python scripts/plot_confidence.py --config configs/experiments/vggt_waymo_val.yaml
+```
+
+Waymo's five cameras share one lens type (about 50° wide); there is no rear and no wide-angle
+camera. Front cameras are 1920x1280 and side cameras 1920x886, so VGGT gets 518x350 and 518x238
+inputs in one clip; the side images are centred on a white 518x350 canvas, as VGGT's own loader
+does, and their ground truth is placed at the same offset (the padding is never scored).
 
 Waymo's cameras have a rolling shutter: each image is read out column by column over about
 44 ms, in which the car can move close to a metre. Ground truth takes each LiDAR return's pixel
