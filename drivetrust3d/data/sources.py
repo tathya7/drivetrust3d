@@ -37,6 +37,9 @@ class ClipInputs:
     steps: List[int]
     source_sizes: List[Tuple[int, int]]  # (width, height) of each image before resizing
     meta: dict  # source-specific keys saved with the clip, e.g. nuScenes sample tokens
+    # 3x3 pinhole intrinsics of each image at its source size (pixel centres at integer
+    # coordinates), for backbones that take the calibration as input; None if not provided.
+    intrinsics: Optional[List[np.ndarray]] = None
 
 
 @dataclass
@@ -111,6 +114,7 @@ class NuScenesSource:
         return ClipInputs(
             c.clip_id, scene, start, [f.image_path for f in c.frames], c.channels, c.steps,
             [(f.width, f.height) for f in c.frames], {"sample_tokens": [s.token for s in c.samples]},
+            [f.intrinsics for f in c.frames],
         )
 
     def conditions(self, scene: str) -> Dict[str, bool]:

@@ -24,12 +24,20 @@ squares over each image's content box stands in for them (on nuScenes the fit is
 0.3 px median, 0.5 px on the wide CAM_BACK).
 
 On a Mac this runs on MPS in float32; on one nuScenes clip it matches CPU to 1e-6 in depth.
+
+Known intrinsics. Pi3X can also take each camera's calibration as input (`conditions:
+[intrinsics]` in the experiment's backbone block); a driving stack always has it. The true
+intrinsics are resized to the input like the image and turned into a ray (x/z, y/z, 1) per input
+pixel, which is what Pi3X computes itself from intrinsics. Passing the rays rather than the
+matrix keeps this repo's pixel convention (centres at integer coordinates; π3 uses half-integers)
+and avoids Pi3X's own float64 pixel grid, which MPS cannot hold. Only the ray branch is kept;
+Pi3X's depth and pose conditions are never given here.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -39,6 +47,7 @@ from drivetrust3d.backbones.images import ImageLike, image_sizes, pick_device, p
 PIXEL_LIMIT = 255_000
 PATCH_SIZE = 14
 DEFAULT_CHECKPOINT = "yyfz233/Pi3X"
+CONDITIONS = ("intrinsics",)
 
 
 def reference_size(width: int, height: int, pixel_limit: int = PIXEL_LIMIT) -> Tuple[int, int]:
@@ -76,6 +85,28 @@ def preprocess(images: Sequence[ImageLike]):
     return resize_and_pad(images, input_sizes(image_sizes(images)), Image.Resampling.LANCZOS)
 
 
+def input_intrinsics(intrinsics: Sequence[np.ndarray], source_sizes: Sequence[Tuple[int, int]],
+                     boxes: np.ndarray) -> np.ndarray:
+    """(S, 3, 3): each image's true intrinsics at its source size, resized to its content box and
+    shifted to the box's place in the input."""
+    from drivetrust3d.geometry import resize_intrinsics
+
+    out = []
+    for K, src, (x0, y0, w, h) in zip(intrinsics, source_sizes, boxes):
+        K2 = resize_intrinsics(K, src, (int(w), int(h)))
+        K2[0, 2] += x0
+        K2[1, 2] += y0
+        out.append(K2)
+    return np.stack(out)
+
+
+def pixel_rays(K: np.ndarray, width: int, height: int) -> np.ndarray:
+    """(S, H, W, 3) float32 rays (x/z, y/z, 1) through every input pixel centre for (S, 3, 3) K."""
+    v, u = np.mgrid[0:height, 0:width].astype(np.float64)
+    pix = np.stack([u, v, np.ones_like(u)], axis=-1)
+    return np.einsum("sij,hwj->shwi", np.linalg.inv(K), pix).astype(np.float32)
+
+
 def fit_intrinsics(rays_xy: np.ndarray, box: Sequence[int]) -> np.ndarray:
     """3x3 pinhole intrinsics from per-pixel normalised rays (H, W, 2) inside box (x0, y0, w, h).
 
@@ -93,17 +124,26 @@ def fit_intrinsics(rays_xy: np.ndarray, box: Sequence[int]) -> np.ndarray:
 
 
 class Pi3Backbone:
-    def __init__(self, checkpoint: str = DEFAULT_CHECKPOINT, device: str = "auto"):
+    def __init__(self, checkpoint: str = DEFAULT_CHECKPOINT, device: str = "auto", conditions: Sequence[str] = ()):
         self.checkpoint = checkpoint
         self.x = checkpoint.rstrip("/").lower().endswith("pi3x")
         self.name = "pi3x" if self.x else "pi3"
+        self.conditions = tuple(conditions)
+        if set(self.conditions) - set(CONDITIONS):
+            raise ValueError(f"unknown conditions {sorted(set(self.conditions) - set(CONDITIONS))}; know {CONDITIONS}")
+        if self.conditions and not self.x:
+            raise ValueError("only Pi3X takes conditions; the original Pi3 sees images only")
         self.device = pick_device(device)
         self.dtype = pick_dtype(self.device)
         if self.x:
             from pi3.models.pi3x import Pi3X
 
             model = Pi3X.from_pretrained(checkpoint)
-            model.disable_multimodal()  # images only: no pose, ray or depth conditions
+            if self.conditions:
+                for attr in ("depth_encoder", "depth_emb", "pose_inject_blk"):  # keep the ray branch only
+                    delattr(model, attr)
+            else:
+                model.disable_multimodal()  # images only: no pose, ray or depth conditions
         else:
             from pi3.models.pi3 import Pi3
 
@@ -113,17 +153,34 @@ class Pi3Backbone:
             p.requires_grad_(False)
 
     def describe(self) -> dict:
-        return {"name": self.name, "checkpoint": self.checkpoint, "device": self.device, "dtype": str(self.dtype)}
+        out = {"name": self.name, "checkpoint": self.checkpoint, "device": self.device, "dtype": str(self.dtype)}
+        if self.conditions:
+            out["conditions"] = list(self.conditions)
+        return out
 
-    def predict(self, images: Sequence[ImageLike]) -> BackboneOutput:
+    def predict(self, images: Sequence[ImageLike], intrinsics: Optional[Sequence[np.ndarray]] = None) -> BackboneOutput:
+        """intrinsics: each image's 3x3 intrinsics at its source size; required with the
+        intrinsics condition, refused without it (it would be silently ignored)."""
         import torch
 
+        if ("intrinsics" in self.conditions) != (intrinsics is not None):
+            raise ValueError(f"intrinsics {'missing' if intrinsics is None else 'given'} "
+                             f"for a backbone with conditions {list(self.conditions)}")
         batch, boxes = preprocess(images)
         batch = batch.to(self.device)[None]
+        kwargs = {}
+        if intrinsics is not None:
+            K = input_intrinsics(intrinsics, image_sizes(images), boxes)
+            rays = pixel_rays(K, batch.shape[-1], batch.shape[-2])
+            on = torch.ones(1, len(images), dtype=torch.bool, device=self.device)
+            kwargs = {  # explicit masks: Pi3X otherwise draws them at random
+                "rays": torch.from_numpy(rays)[None].to(self.device),
+                "mask_add_ray": on, "mask_add_depth": ~on, "mask_add_pose": ~on,
+            }
         with torch.inference_mode(), torch.autocast(
             device_type=self.device.split(":")[0], dtype=self.dtype, enabled=self.dtype != torch.float32
         ):
-            predictions = self.model(batch)
+            predictions = self.model(batch, **kwargs)
         out = to_output(predictions, boxes)
         if (boxes[:, 2:] != out.image_size).any():
             out.content_box = boxes

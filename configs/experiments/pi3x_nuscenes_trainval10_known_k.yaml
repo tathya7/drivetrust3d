@@ -1,0 +1,15 @@
+# Pi3X on nuScenes trainval part 10 (85 night scenes), given each camera's true intrinsics as input.
+# Same clips as pi3x_nuscenes_trainval10.yaml; scripts/known_intrinsics.py compares the two.
+dataset: configs/datasets/nuscenes_trainval10.yaml
+backbone:
+  name: pi3x
+  checkpoint: yyfz233/Pi3X
+  conditions: [intrinsics]   # rays from the true intrinsics; no depth or pose input
+clips:
+  num_steps: 1      # keyframes per clip
+  stride: 1         # keyframes between steps (nuScenes keyframes are 2 Hz)
+  clip_stride: 5    # keyframes between clip starts; 5 gives about 8 clips per 20 s scene
+cache_root: cache/known_k   # kept apart: clip ids match the images-only clips
+eval:
+  min_depth: 1.0    # metres; LiDAR returns closer than this are ignored
+  max_depth: 80.0   # metres; the usual cap for driving depth benchmarks

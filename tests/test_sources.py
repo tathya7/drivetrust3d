@@ -30,6 +30,7 @@ def test_nuscenes_source_matches_the_clip_sampler(fake_nuscenes, tmp_path):
     clip = src.clip("scene-0001", 1, clips)
     assert clip.clip_id == "scene-0001_001" and clip.meta == {"sample_tokens": ["s1"]}
     assert clip.channels[0] == "CAM_FRONT" and len(clip.images) == 6
+    np.testing.assert_array_equal(clip.intrinsics[0], [[100, 0, 100], [0, 100, 50], [0, 0, 1]])
     meta = {"scene": "scene-0001", "sample_tokens": ["s1"], "steps": clip.steps, "channels": clip.channels}
     W, H = 518, 294
     truth = src.ground_truth(meta, (W, H), np.tile([0, 0, W, H], (6, 1)), min_depth=1.0)

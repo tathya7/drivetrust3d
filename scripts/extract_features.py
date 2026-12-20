@@ -78,7 +78,12 @@ def main() -> None:
     for i, (scene, start, out) in enumerate(jobs, 1):
         t = time.time()
         clip = source.clip(scene, start, clips_cfg)
-        output = backbone.predict(clip.images)
+        if "intrinsics" in exp["backbone"].get("conditions", ()):
+            if clip.intrinsics is None:
+                sys.exit(f"{ds['name']} clips carry no intrinsics, which this backbone needs as input")
+            output = backbone.predict(clip.images, intrinsics=clip.intrinsics)
+        else:
+            output = backbone.predict(clip.images)
         meta = {
             "clip_id": clip.clip_id,
             "scene": scene,

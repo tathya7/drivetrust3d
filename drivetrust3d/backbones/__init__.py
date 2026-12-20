@@ -11,7 +11,7 @@ def load_backbone(cfg: dict, device: str = "auto"):
         from drivetrust3d.backbones.pi3 import Pi3Backbone
 
         default = "yyfz233/Pi3X" if cfg["name"] == "pi3x" else "yyfz233/Pi3"
-        backbone = Pi3Backbone(cfg.get("checkpoint", default), device=device)
+        backbone = Pi3Backbone(cfg.get("checkpoint", default), device=device, conditions=cfg.get("conditions", ()))
         if backbone.name != cfg["name"]:
             raise ValueError(f"backbone name {cfg['name']!r} does not match checkpoint {backbone.checkpoint!r}")
         return backbone
