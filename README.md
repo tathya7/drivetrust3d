@@ -1,107 +1,151 @@
 # DriveTrust3D
 
-Feed-forward 3D models (VGGT, DVGT, MapAnything, π3) turn camera images into depth, 3D points
-and camera poses in one pass, but their confidence can't be trusted on driving data.
-DriveTrust3D is an open benchmark and a plug-in uncertainty module that tell a driving stack
-which pixels, poses and views to trust, checked against LiDAR on Waymo and nuScenes.
+Feed-forward 3D models such as VGGT and π3 turn camera images into depth, 3D points and camera
+poses in one pass, and each pixel comes with a confidence. DriveTrust3D measures whether that
+confidence can be trusted on driving data, checked against LiDAR on nuScenes and Waymo, and will add
+a plug-in uncertainty module that tells a driving stack which pixels, poses and views to trust.
 
-> Status: before v0.1. Results on nuScenes and Waymo below; more backbones and the uncertainty
-> module come next.
+> Status: v0.1, the benchmark. Two frozen backbones (VGGT-1B and Pi3X) on 170 nuScenes scenes and
+> 50 Waymo segments. The uncertainty module comes next.
 
-## First results: VGGT on nuScenes and Waymo
+## v0.1 findings
 
-VGGT-1B, frozen, on clips of one keyframe × 6 cameras, scored against LiDAR depth in 1–80 m on
-three sets: nuScenes-mini, and two file blobs of nuScenes trainval, one all daytime (Singapore
-and Boston) and one all night (Singapore, 16 scenes in rain). Depth is aligned to LiDAR in three
-ways, from most to least lenient:
+Each clip is one moment seen by every camera of the car (6 on nuScenes, 5 on Waymo). Depth is
+scored against LiDAR in 1–80 m. The models' depth has no metric scale, so it is aligned to LiDAR
+first. The usual protocol fits a scale per image; a driving stack cannot refit each camera to
+LiDAR, so the headline here fits **one scale per clip, shared by all its cameras**. A pixel
+*fails* when its depth is off by a factor of 1.25 or more. AUROC measures how well the model's
+own confidence picks out failed pixels: 0.5 is chance, below 0.5 the most confident pixels are
+the most wrong.
 
-| Data | scenes | images | AbsRel, scale and shift per image | AbsRel, one scale per image | AbsRel, one scale per clip | δ<1.25, one scale per clip |
-|---|---:|---:|---:|---:|---:|---:|
-| nuScenes-mini | 10 (3 night) | 510 | 0.140 | 0.159 | 0.200 | 0.719 |
-| trainval blob 1, day | 85 | 4,098 | 0.128 | 0.166 | 0.203 | 0.744 |
-| trainval blob 10, night | 85 | 4,206 | 0.191 | 0.224 | 0.258 | 0.596 |
-| Waymo val, 31 day + 19 night | 50 | 2,000 | 0.092 | 0.108 | 0.144 | 0.843 |
+| Data | Model | images | AbsRel, scale and shift per image | AbsRel, one scale per image | AbsRel, one scale per clip | failed, one scale per clip | AUROC, one scale per clip |
+|---|---|---:|---:|---:|---:|---:|---:|
+| nuScenes-mini, 10 scenes (3 night) | VGGT | 510 | 0.140 | 0.159 | 0.200 | 29.7% | 0.60 |
+| | Pi3X | 510 | 0.104 | 0.112 | 0.169 | 28.5% | 0.71 |
+| nuScenes trainval blob 1, 85 day scenes | VGGT | 4,098 | 0.128 | 0.166 | 0.203 | 27.0% | 0.57 |
+| | Pi3X | 4,098 | 0.093 | 0.100 | 0.152 | 25.8% | 0.69 |
+| nuScenes trainval blob 10, 85 night scenes | VGGT | 4,206 | 0.191 | 0.224 | 0.258 | 41.4% | 0.64 |
+| | Pi3X | 4,206 | 0.166 | 0.187 | 0.238 | 41.1% | 0.66 |
+| Waymo validation, 50 segments (19 night) | VGGT | 2,000 | 0.092 | 0.108 | 0.144 | 15.7% | 0.78 |
+| | Pi3X | 2,000 | 0.072 | 0.079 | 0.090 | 9.2% | 0.87 |
 
-The usual per-image protocol hides a 35–59% rise in error that a driving stack would see, since
-a stack cannot refit each camera to LiDAR (one scale per clip shares it across the rig).
+**1. Per-image scoring hides much of the error a driving stack would see.** Sharing one scale
+across the cameras raises AbsRel by 25–63% over a scale and shift per image, for both models on
+every set.
 
-**Does VGGT's confidence track its error?** Pixels of both trainval blobs (170 scenes, 30.5M
-LiDAR pixels) binned by VGGT's own depth confidence, with one scale per clip:
+**2. Both models are confidently wrong about nuScenes' wide-angle back camera.** CAM_BACK has an
+89° lens; the other five cameras have 65°. With one scale per clip, CAM_BACK fails on 55% of its
+pixels with VGGT and 78% with Pi3X (29% and 22% on the other five), and its error does not fall as
+confidence rises (AUROC 0.53 and 0.35, over the 170 trainval scenes). On the other five cameras
+the same confidences work (AUROC 0.65 and 0.81):
 
-![Mean depth error per VGGT confidence percentile on 170 nuScenes scenes, split by moving objects, camera, night, rain and LiDAR distance](docs/figures/confidence_vs_error_clip_scale.png)
+![Mean depth error per confidence percentile, CAM_BACK against the other five cameras, for VGGT and Pi3X on 170 nuScenes scenes](docs/figures/cam_back_confidence.png)
 
-- **Confidently wrong on the wide-angle back camera.** CAM_BACK has a wider lens than the other
-  five cameras (focal length 262 vs about 410 px at VGGT's input size). VGGT predicts its focal
-  length 28% too long (the other cameras are within 5%) and its depth 28–32% too far relative to
-  the other cameras (medians per clip; the same in Singapore and Boston). With one scale per
-  clip, CAM_BACK's AbsRel is 0.31 by day and by night, against 0.13–0.29 for the other cameras.
-  From the 40th confidence percentile up its error stays at 0.26–0.29 however confident VGGT is;
-  its most confident fifth averages 0.27, against 0.11 for the other cameras.
-- **Moving objects get lower confidence, but not low enough.** Only 7% of their pixels are in
-  VGGT's top 20% for confidence (20% for background), yet at the same confidence their error is
-  higher than background in every bin; in the top 20% it is 1.8× as high (1.3× by day alone).
-- **Night is harder, and VGGT knows it.** Within Singapore, night raises AbsRel from 0.128 to
-  0.189 and drops δ<1.25 from 0.834 to 0.709, even with a scale and shift per image. VGGT
-  responds: 8% of night pixels reach its top 20% for confidence, against 33% by day, and its
-  confidence ranks errors better at night than by day (AUROC 0.64 against 0.57). Rain at night
-  adds little (AbsRel 0.200 against 0.189), and there is no daytime rain in these blobs.
-- **About a quarter of LiDAR pixels** (26%), mostly nearby road, sit exactly at the confidence
-  floor of 1.0, so the confidence cannot rank them at all.
+The error is a scale error over the whole camera: both models put CAM_BACK's depth too far
+relative to the other cameras (its own best scale is 0.80–0.82 of the rig's for VGGT, 0.69–0.74
+for Pi3X), so every pixel carries it, the confident ones included. Given CAM_BACK's own scale instead
+of the shared one, it is an ordinary camera: 25% (VGGT) and 19% (Pi3X) of its pixels fail, and
+Pi3X's AUROC there is 0.84. Per-pixel confidence cannot flag an error that is the same for every
+pixel of a camera: intervals from either model's confidence that claim to hold 50% of CAM_BACK's
+LiDAR depths hold 25% (VGGT) and 15% (Pi3X).
 
-**Is the confidence usable as an uncertainty?** Standard uncertainty metrics on the same 170
-scenes, one scale per clip; definitions are in `drivetrust3d/eval/uncertainty.py`:
+**3. Pi3X borrows the other cameras' lens; VGGT misreads this one camera.** The lens test
+(`scripts/lens_test.py`, 40 day scenes) centre-crops one camera to narrow its field of view and
+reruns the clip; `scripts/lens_alone.py` runs single cameras on their own:
 
-- **A weak failure detector.** 34% of pixels are off by a factor of 1.25 or more. VGGT's confidence
-  separates them from good pixels with AUROC 0.62, where 0.5 is chance, and discarding the least
-  confident pixels first achieves 36% of the best possible improvement. On CAM_BACK alone, AUROC
-  is 0.53.
-- **Calibrated on average, not where it matters.** Confidence mapped to intervals on half the scenes
-  covers 90% of LiDAR depths on the other half, and 89–91% by day, at night and in rain, but only
-  83% on moving objects and 68% beyond 40 m. On CAM_BACK, the interval claiming 50% contains 25%
-  of LiDAR depths.
-- **Barely sharper than ignoring it.** These intervals are on average no narrower than one
-  interval shared by every pixel (mean factor ×1.75 against ×1.72), which uses no confidence.
+![Field of view each model assumes against the true one, for CAM_BACK and CAM_FRONT cropped inside the clip and run alone](docs/figures/lens_fov.png)
 
-![Coverage of intervals derived from VGGT's confidence against their claimed level, per slice, on 170 nuScenes scenes](docs/figures/calibration_clip_scale.png)
+- **Pi3X** reads CAM_BACK's 89° as 87° when it sees that camera alone, but as 71° inside the
+  six-camera clip, pulled towards the other cameras' 65°. Cropped to 65°, CAM_BACK's problem
+  disappears: depth scale 0.98 of the rig's (0.75 uncropped), AbsRel 0.107 (0.341) and AUROC 0.83
+  (0.34). Narrowing CAM_FRONT to 35° produces the mirror error: Pi3X assumes 57°, puts the
+  camera's depth 1.74× too near and its AUROC drops to 0.14. On Waymo, where all five cameras
+  share one 50° lens, Pi3X's focal lengths are within 2%.
+- **VGGT** follows the front camera's lens as it narrows (65°, 54°, 46°, 35° read as 67°, 55°,
+  49°, 42°), but reads CAM_BACK 10–15° too narrow at every crop, and alone (80° for 89°).
+  Cropped to 65°, CAM_BACK is still read as 50° and stays wrong (AbsRel 0.323). The crops also
+  cut out the strip of the ego car's boot at the bottom of CAM_BACK, so the boot is not the cause
+  either. This benchmark does not isolate what is.
 
-**Same-lens control: Waymo.** 50 Waymo validation segments (Phoenix, San Francisco and other
-locations; 19 at night), one frame × 5 cameras per clip, scored the same way. Waymo's five
-cameras share one lens type and none faces backwards, so Waymo cannot test CAM_BACK itself; it
-tests whether the rest holds on another rig. Neither dataset is in VGGT's training data. Waymo's
-40.1M LiDAR pixels give, with one scale per clip:
+**4. Elsewhere, Pi3X's confidence is far more useful than VGGT's.** Over the 170 trainval
+scenes, Pi3X is more accurate and its confidence ranks failures better: on moving objects
+(AbsRel 0.21 against 0.54; confidence-based 90% intervals cover 89% of LiDAR depths, against
+83%), beyond 40 m (78% coverage, against 68%), and on Waymo (AUROC 0.87, against 0.78).
 
-- **Easier, and the confidence is far more useful.** 16% of pixels fail (34% on nuScenes);
-  confidence detects them with AUROC 0.78 (0.62) and reaches 59% of the best possible
-  sparsification gain (36%). Better images (1920×1280 against 1600×900) and denser LiDAR
-  (64 beams against 32) may both contribute; this benchmark cannot separate them.
-- **A smaller cross-camera scale offset without a wide lens, and the confidence sees it.** The
-  side cameras' own best scale is 0.92 (SIDE_RIGHT) and 0.97 (SIDE_LEFT) of the rig's, against
-  0.81 for nuScenes CAM_BACK and 1.00–1.04 for the front cameras. With one scale per clip their
-  AbsRel is 0.22 and 0.16 against 0.11 for the front cameras. Unlike on CAM_BACK, VGGT is less
-  confident there (15–16% of their pixels in its top 20%, against 22–25%) and its confidence
-  still ranks their errors (AUROC 0.67–0.76, against 0.51–0.54 on CAM_BACK).
-- **Night replicates.** Night raises AbsRel from 0.119 to 0.184 (+55%; +48% on nuScenes) and
-  VGGT again compensates: its intervals cover 89.7% at night, where one shared interval covers
-  83.8%.
-- **Beyond 40 m replicates; moving objects do not.** Beyond 40 m, 34% of pixels fail, AUROC is
-  the lowest of any slice (0.70) and the 90% interval covers 86%. On moving objects the ranking
-  is weaker than on background (AUROC 0.69 against 0.78) but the intervals are, if anything, too
-  wide (91% covered), unlike nuScenes (83%).
-- **No sharper than ignoring it.** VGGT's 90% intervals average ×1.38 against ×1.35
-  for one shared interval: the confidence moves width to night and far range rather than
-  narrowing intervals overall.
+**5. Night is harder, and both models know it, but Pi3X misjudges every lens at night.**
+Night raises AbsRel with one scale per clip by 27% (VGGT) and 57% (Pi3X) over the day scenes
+(which also include Boston; the night scenes are all Singapore). Both models lower their
+confidence at night: 8% (VGGT) and 5% (Pi3X) of night pixels reach their top 20% for confidence,
+against 33% and 36% by day, and intervals from their confidence still cover 89–90% at night.
+At night Pi3X overestimates every nuScenes camera's focal length (1.22× on the 65° cameras,
+1.94× on CAM_BACK; about 1.0× and 1.4× by day). The shared scale absorbs a uniform error, but
+CAM_BACK's AbsRel rises to 0.45. The same Singapore district (Queenstown) by day reads 0.97× (two
+scenes in nuScenes-mini) against 1.21× at night, so the cause is darkness rather than place.
+VGGT's focal lengths do not change at night.
 
-![Coverage of intervals derived from VGGT's confidence against their claimed level, per slice, on 50 Waymo segments](docs/figures/waymo_calibration_clip_scale.png)
+**6. As intervals, neither confidence is sharper than none.** Mapped to intervals that cover
+90% of LiDAR depths, either model's confidence gives intervals no narrower on average than one
+interval shared by every pixel (nuScenes: ×1.75 against ×1.72 for VGGT, ×1.70 against ×1.67 for
+Pi3X; Waymo: ×1.38 against ×1.35, ×1.24 against ×1.23). The confidence moves width towards
+night, far range and moving objects rather than narrowing intervals overall.
 
-Caveats: the CAM_BACK result rests on one wide-angle camera on one rig (nuScenes); Waymo has
-no equivalent camera, only a milder side-camera offset. nuScenes night and rain are Singapore
-only, and Waymo's validation split has one rain segment, so rain is untested beyond that; moving-object labels come from annotated 3D boxes; each clip covers
-one moment, without temporal context; the CAM_BACK effect appears only when cameras share one
-scale. LiDAR depth is ambiguous on see-through surfaces: in Boston scenes 0096 and 0097 LiDAR hits
-a chain-link fence about 4 m away while VGGT sees the buildings behind it, which lifts the mean
-AbsRel of the two right cameras in Boston from a median of about 0.17 to 0.35–0.41.
+**7. Seeing each camera at several moments does not fix it.** Each clip above is one moment.
+On 20 day scenes, `scripts/temporal_check.py` gives the models four keyframes instead (1.5 s,
+24 images), so they see every camera from four positions along the drive. The other five cameras
+improve (AbsRel with a shared scale 0.174 to 0.154 for VGGT, 0.110 to 0.090 for Pi3X), but
+CAM_BACK's lens and scale stay where they were: focal length 1.26× to 1.28× (VGGT) and 1.42× to
+1.40× (Pi3X), own scale 0.78 both times (VGGT) and 0.74 to 0.76 (Pi3X) of the rig's. Pi3X's AUROC there stays
+inverted (0.24 to 0.37 on these 20 clips). One scale holds across the 1.5 s: the shared scale moves
+by 0.5–1.2% between moments.
 
-**Denser ground truth.** One LiDAR sweep leaves most pixels empty. Adding the sweeps from about
+Per-slice plots for each model, error against confidence and interval calibration (moving
+objects, camera, night, rain, distance): VGGT
+([error](docs/figures/vggt_nuscenes_confidence_vs_error.png),
+[intervals](docs/figures/vggt_nuscenes_calibration.png)) and Pi3X
+([error](docs/figures/pi3x_nuscenes_confidence_vs_error.png),
+[intervals](docs/figures/pi3x_nuscenes_calibration.png)).
+
+### What was checked
+
+- **Ground truth.** LiDAR projection checked by overlay (`scripts/check_projection.py`) and, on
+  Waymo, against Waymo's own rolling-shutter projection (1.4–1.8 px median at 1920 px wide).
+  Denser multi-sweep ground truth disagrees with the current sweep on 3.0% (nuScenes) and 1.5%
+  (Waymo) of held-out pixels, and the findings hold on it (below).
+- **Pi3X wrapper.** Its preprocessing is pixel-identical to π3's own loader (a unit test). On a
+  Mac (MPS) its depth matches CPU to 1e-6. π3 predicts a ray per pixel rather than intrinsics;
+  the pinhole fitted to those rays is within 0.5 px median. Waymo's shorter side cameras are
+  padded inside the clip; that changes their per-image AbsRel by 0.002 against running them
+  alone.
+- **Refactors.** Adding the second backbone changed no VGGT number: all three VGGT benchmarks
+  were rerun and are identical.
+- **The night lens error** was checked against location, as above.
+- **Far-range edges.** Beyond 40 m, Pi3X's most confident pixels first looked as wrong as its
+  least confident. Many are LiDAR returns seen past the edge of a nearer object: the LiDAR sits
+  higher than the cameras and sees behind edges the camera cannot. At night, 53% of Pi3X's most
+  confident tenth of far pixels have a LiDAR return at least 20% nearer within 4 px, against 10%
+  of its least confident tenth (`scripts/check_edge_pixels.py`). Pi3X is right about the near
+  object there and the ground truth is wrong. Without those pixels its far-range error still
+  rises slightly at the most confident end (0.18 to 0.27 by day). CAM_BACK's most confident far
+  pixels are rarely at edges (6–7%), and removing them leaves its AUROC unchanged.
+
+### Limitations
+
+- The CAM_BACK finding rests on one wide-angle camera on one rig (nuScenes). Waymo has no wide or
+  rear camera; it serves as a same-lens control.
+- nuScenes night and rain are Singapore only, and Waymo's validation split has one rain segment,
+  so rain is barely tested.
+- Sparse LiDAR is wrong at object edges (above) and on see-through surfaces: in Boston scenes
+  0096 and 0097 it hits a chain-link fence about 4 m away while the models see the buildings
+  behind it.
+- Moving-object labels come from annotated 3D boxes.
+- Neither nuScenes nor Waymo is in VGGT's training data. π3's paper lists no real-world driving
+  dataset among its 15, but one is an unnamed internal dynamic-scene dataset, and Pi3X's
+  training data is not documented.
+- The VGGT-1B and Pi3X weights are CC-BY-NC-4.0: research use only.
+
+## Denser ground truth
+
+This was run with VGGT only. One LiDAR sweep leaves most pixels empty. Adding the sweeps from about
 a second before and after (nuScenes keyframes −2…+2, Waymo frames −10…+10) gives 3.6× as many
 scored pixels on nuScenes and 2.2× on Waymo. Only static surfaces are added
 (`drivetrust3d/gt/accumulate.py`):
@@ -149,27 +193,53 @@ them fail, against 34% of current-sweep pixels. Pooled numbers therefore look a 
 pixels to 0.5%. The tables above keep single-sweep ground truth; compare slices rather than
 pooled numbers across the two.
 
-Reproduce (after the setup and data steps below). For one dataset:
+## Reproduce
+
+After the setup and data steps below. On a Mac, run `export PYTORCH_ENABLE_MPS_FALLBACK=1` first.
+Each experiment config names one backbone (`vggt` or `pi3x`) and one dataset (`nuscenes_mini`,
+`nuscenes_trainval01`, `nuscenes_trainval10` or `waymo_val`). For one of them:
 
 ```bash
-python scripts/extract_features.py --config configs/experiments/vggt_nuscenes_mini.yaml
-python scripts/run_benchmark.py --config configs/experiments/vggt_nuscenes_mini.yaml
-python scripts/plot_confidence.py --config configs/experiments/vggt_nuscenes_mini.yaml
-python scripts/eval_uncertainty.py --config configs/experiments/vggt_nuscenes_mini.yaml
+python scripts/extract_features.py --config configs/experiments/pi3x_nuscenes_mini.yaml
+python scripts/run_benchmark.py --config configs/experiments/pi3x_nuscenes_mini.yaml
+python scripts/plot_confidence.py --config configs/experiments/pi3x_nuscenes_mini.yaml
+python scripts/eval_uncertainty.py --config configs/experiments/pi3x_nuscenes_mini.yaml
 ```
 
-The figures above pool the two trainval blobs; run the first two commands for each blob's
-config, then:
+The nuScenes figures and numbers above pool the two trainval blobs; run the first two commands for
+each blob's config, then:
 
 ```bash
-python scripts/plot_confidence.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml
-python scripts/eval_uncertainty.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml
+python scripts/plot_confidence.py --config configs/experiments/pi3x_nuscenes_trainval01.yaml configs/experiments/pi3x_nuscenes_trainval10.yaml
+python scripts/eval_uncertainty.py --config configs/experiments/pi3x_nuscenes_trainval01.yaml configs/experiments/pi3x_nuscenes_trainval10.yaml
+python scripts/check_edge_pixels.py --config configs/experiments/pi3x_nuscenes_trainval01.yaml configs/experiments/pi3x_nuscenes_trainval10.yaml
 ```
 
-For multi-sweep ground truth, use the `_ms` configs, such as
-`vggt_nuscenes_trainval01_ms.yaml` or `vggt_waymo_val_ms.yaml`, in `run_benchmark.py` and the
-later steps. They reuse the cached VGGT outputs, so `extract_features.py` need not run again. The
-held-out check samples 30 clips:
+The lens tests run the backbone again on 40 day scenes, about 1.5–2 hours per backbone on a
+16 GB Mac for `lens_test.py` and a few minutes for `lens_alone.py`:
+
+```bash
+python scripts/lens_test.py --config configs/experiments/pi3x_nuscenes_trainval01.yaml
+python scripts/lens_alone.py --config configs/experiments/pi3x_nuscenes_trainval01.yaml
+```
+
+The check with several moments uses its own configs and cache (`cache/t4`), one clip from the
+middle of each of 20 scenes spread over blob 1; on a 16 GB Mac each 24-image clip takes 2–3
+minutes:
+
+```bash
+python scripts/extract_features.py --config configs/experiments/pi3x_nuscenes_trainval01_t4.yaml --clips-per-scene 1 --scenes scene-0001 scene-0005 scene-0010 scene-0014 scene-0019 scene-0023 scene-0028 scene-0032 scene-0036 scene-0043 scene-0047 scene-0052 scene-0056 scene-0060 scene-0065 scene-0069 scene-0074 scene-0093 scene-0098 scene-0102
+python scripts/run_benchmark.py --config configs/experiments/pi3x_nuscenes_trainval01_t4.yaml
+python scripts/temporal_check.py --config configs/experiments/pi3x_nuscenes_trainval01_t4.yaml
+```
+
+Replace `pi3x` with `vggt` for the other backbone. With both done, `python scripts/plot_release.py`
+redraws the two comparison figures.
+
+For multi-sweep ground truth, use the `_ms` configs, such as `vggt_nuscenes_trainval01_ms.yaml`
+or `vggt_waymo_val_ms.yaml`, in `run_benchmark.py` and the later steps. They reuse the cached
+backbone outputs, so `extract_features.py` need not run again. The held-out check samples 30
+clips:
 
 ```bash
 python scripts/check_accumulated_gt.py --config configs/experiments/vggt_nuscenes_trainval01_ms.yaml
@@ -257,19 +327,14 @@ python scripts/download_waymo.py --count 50
 python scripts/check_waymo_projection.py
 ```
 
-Then run VGGT and score it exactly as for nuScenes, with the Waymo config:
-
-```bash
-PYTORCH_ENABLE_MPS_FALLBACK=1 python scripts/extract_features.py --config configs/experiments/vggt_waymo_val.yaml
-python scripts/run_benchmark.py --config configs/experiments/vggt_waymo_val.yaml
-python scripts/eval_uncertainty.py --config configs/experiments/vggt_waymo_val.yaml
-python scripts/plot_confidence.py --config configs/experiments/vggt_waymo_val.yaml
-```
+Then run a backbone and score it exactly as for nuScenes, with a Waymo config such as
+`configs/experiments/pi3x_waymo_val.yaml` (see Reproduce above).
 
 Waymo's five cameras share one lens type (about 50° wide); there is no rear and no wide-angle
-camera. Front cameras are 1920x1280 and side cameras 1920x886, so VGGT gets 518x350 and 518x238
-inputs in one clip; the side images are centred on a white 518x350 canvas, as VGGT's own loader
-does, and their ground truth is placed at the same offset (the padding is never scored).
+camera. Front cameras are 1920x1280 and side cameras 1920x886, so one clip mixes two image sizes (VGGT
+518x350 and 518x238; Pi3X 616x406 and 616x280). The side images are centred on a white canvas of
+the larger size, as VGGT's own loader does, and their ground truth is placed at the same offset
+(the padding is never scored).
 
 Waymo's cameras have a rolling shutter: each image is read out column by column over about
 44 ms, in which the car can move close to a metre. Ground truth takes each LiDAR return's pixel
@@ -302,40 +367,48 @@ It prints per-camera point counts and depth ranges and writes a 2×3 overlay to
 - **A few far points on near objects:** the LiDAR sits higher than the cameras and sees behind
   some edges. Small amounts are normal.
 
-## Running VGGT
+## Running the backbones
 
-Install PyTorch and VGGT (pinned to a tested commit), then extract one clip:
+Install PyTorch and both backbones (each pinned to a tested commit), then extract one clip with
+each:
 
 ```bash
-uv pip install -e ".[vggt]"
+uv pip install -e ".[vggt,pi3]"
 python scripts/extract_features.py --config configs/experiments/vggt_nuscenes_mini.yaml --max-clips 1
+python scripts/extract_features.py --config configs/experiments/pi3x_nuscenes_mini.yaml --max-clips 1
 ```
 
-The first run downloads the VGGT-1B weights (about 5 GB, CC-BY-NC-4.0). Each clip is saved once to
-`cache/vggt/nuscenes/<scene>/<clip>.npz` with depth, native confidence, world points, poses and
-intrinsics at VGGT's 518×294 input resolution, plus the config and git commit that produced it.
-Clips already cached are skipped, so a stopped run resumes.
+The first run of each downloads its weights (VGGT-1B about 5 GB, Pi3X about 4 GB). Each clip is
+saved once to `cache/<backbone>/<dataset>/<scene>/<clip>.npz` with depth, native confidence,
+world points, poses and intrinsics at the backbone's input resolution (on nuScenes, 518×294 for
+VGGT and 672×378 for Pi3X), plus the config and git commit that produced it. Clips already cached
+are skipped, so a stopped run resumes.
 
-On a Mac this runs short clips (one keyframe × 6 cameras). For the 8–16-step benchmark clips use
-a GPU: `notebooks/kaggle_extract_vggt.ipynb` runs the same script on Kaggle's free T4.
+The two backbones report different things, so the wrappers convert them
+(`drivetrust3d/backbones/`). For Pi3X, depth is the camera-frame z of its local points, the
+confidence is its raw logit (its own sigmoid saturates and would tie the most confident pixels),
+and the intrinsics are a pinhole fitted to the ray it predicts for each pixel.
+
+On a 16 GB Mac, a clip of one moment × 6 cameras takes about 8 s with either backbone; 24-image
+clips take 2–3 minutes, as memory runs short. `notebooks/kaggle_extract_vggt.ipynb` runs the
+extraction on Kaggle's free T4.
 
 ## Layout
 
 ```
-configs/        one YAML per dataset, backbone and experiment
+configs/        one YAML per dataset and per experiment (backbone × dataset)
 drivetrust3d/
-  data/         dataset loaders (nuScenes now; Waymo v2, Argoverse 2 next) and the clip sampler
-  gt/           LiDAR projection, multi-sweep densification, sky and moving-object masks
-  backbones/    thin frozen wrappers: VGGT, DVGT, MapAnything, pi3
-  cache/        backbone tokens and outputs, written once per clip
-  uncertainty/  calibration, evidential head, view and pose probes
-  baselines/    native confidence, Trust3R, ReVar3R, RobustVGGT
-  corrupt/      stress tests: outlier view, dropped camera, noise, blur
-  eval/         alignment, error and uncertainty metrics, slicing, reports
+  data/         dataset loaders (nuScenes, Waymo v2) and the clip sampler
+  gt/           LiDAR projection (with Waymo's rolling shutter), multi-sweep densification, motion labels
+  backbones/    thin frozen wrappers: VGGT, π3 and Pi3X
+  cache/        backbone outputs, written once per clip
+  eval/         alignment, depth and uncertainty metrics, slicing, plot style
+  uncertainty/  empty for now: the uncertainty module comes after v0.1, as do
+  baselines/    other uncertainty methods to compare against and
+  corrupt/      stress tests (outlier view, dropped camera, noise, blur)
 scripts/        command-line entry points
 docs/figures/   figures shown in this README
-notebooks/      Kaggle runners for GPU jobs
-demo/           Gradio app for the Hugging Face Space
+notebooks/      Kaggle runner for GPU extraction
 tests/          unit tests on a synthetic nuScenes fixture
 ```
 
@@ -350,6 +423,6 @@ backbones never train.
 
 ## License
 
-Code: MIT (see `LICENSE`). The VGGT-1B weights are CC-BY-NC-4.0 and are downloaded separately;
-nuScenes, Waymo and Argoverse data are under their own research-only terms and are never
-included in this repository.
+Code: MIT (see `LICENSE`). The VGGT-1B and Pi3X weights are CC-BY-NC-4.0 (π3's code is
+BSD-3-Clause) and are downloaded separately; nuScenes and Waymo data are under their own
+research-only terms and are never included in this repository.
