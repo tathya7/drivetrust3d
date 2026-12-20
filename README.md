@@ -421,6 +421,12 @@ backbones never train.
 - Depth is camera-frame z (along the optical axis), not the range to the point.
 - Pixel centres are at integer coordinates (OpenCV convention).
 
+## Citing
+
+If you use the benchmark, cite it with `CITATION.cff` (GitHub's "Cite this repository"), and cite
+the backbones you evaluate: [VGGT](https://github.com/facebookresearch/vggt) and
+[π3](https://github.com/yyfz/Pi3).
+
 ## License
 
 Code: MIT (see `LICENSE`). The VGGT-1B and Pi3X weights are CC-BY-NC-4.0 (π3's code is

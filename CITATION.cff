@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use DriveTrust3D, please cite it as below, together with the papers of the backbones you evaluate (VGGT, π3)."
+title: "DriveTrust3D: a benchmark of the confidence of feed-forward 3D models on driving data, checked against LiDAR"
+type: software
+authors:
+  - given-names: Tathya
+    family-names: Bhatt
+version: 0.1.0
+date-released: 2026-12-19
+license: MIT
+repository-code: "https://github.com/tathya7/drivetrust3d"
+abstract: >-
+  DriveTrust3D measures whether the per-pixel confidence of frozen feed-forward 3D models
+  (VGGT-1B and Pi3X in v0.1) can be trusted on driving data. Depth is scored against LiDAR on
+  170 nuScenes scenes (day and night) and 50 Waymo validation segments, with one depth scale per
+  clip shared by all cameras, and the confidence is evaluated as a failure detector and as
+  calibrated intervals per slice (camera, moving objects, night, rain, distance).
+keywords:
+  - 3D vision
+  - autonomous driving
+  - uncertainty
+  - depth estimation
+  - benchmark
+  - nuScenes
+  - Waymo
