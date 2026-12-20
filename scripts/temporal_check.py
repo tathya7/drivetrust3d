@@ -59,6 +59,7 @@ def load_run(bench_dir: Path, clip_ids=None):
         keep = np.array([r["clip_id"] in clip_ids for r in frames])
         m = keep[px["frame_id"]]
         px = {k: v[m] for k, v in px.items()}
+        px["frame_id"] = (np.cumsum(keep) - 1)[px["frame_id"]]  # index into the kept frames
         frames = [r for r in frames if r["clip_id"] in clip_ids]
     return frames, px
 
