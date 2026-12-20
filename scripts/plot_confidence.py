@@ -26,8 +26,13 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from drivetrust3d.eval.benchmark_pixels import backbone_label, benchmark_runs, load_benchmark_pixels, slice_panels  # noqa: E402
-from drivetrust3d.eval.depth import ALIGNMENTS  # noqa: E402
+from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
+    PIXEL_ALIGNMENTS,
+    backbone_label,
+    benchmark_runs,
+    load_benchmark_pixels,
+    slice_panels,
+)
 from drivetrust3d.eval.plot_style import ALIGNMENT_LABEL, RC, TEXT, TEXT_2, group_colors, style_axes  # noqa: E402
 from drivetrust3d.eval.uncertainty import assign_bins, confidence_bin_edges  # noqa: E402
 
@@ -46,7 +51,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=Path, nargs="+", required=True,
                    help="experiment YAML(s); several are pooled, e.g. a day and a night blob")
-    p.add_argument("--alignment", choices=ALIGNMENTS, default="clip_scale")
+    p.add_argument("--alignment", choices=PIXEL_ALIGNMENTS, default="clip_scale")
     p.add_argument("--bench-dir", type=Path, nargs="+", default=[],
                    help="default outputs/benchmark/<experiment>, one per config")
     args = p.parse_args()

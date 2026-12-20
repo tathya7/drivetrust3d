@@ -36,7 +36,7 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from drivetrust3d.eval.benchmark_pixels import backbone_label  # noqa: E402
+from drivetrust3d.eval.benchmark_pixels import backbone_label, clip_scales  # noqa: E402
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, auroc  # noqa: E402
 
 TARGET = "CAM_BACK"
@@ -73,26 +73,13 @@ def load_runs(configs, clip_ids=None):
     return frames, {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
 
 
-def clip_scales(frames, px, factor: np.ndarray) -> np.ndarray:
-    """Per frame: median gt / (factor * pred) over the pixels of its clip (the benchmark's clip_scale)."""
-    clip_of = {}
-    clip_idx = np.array([clip_of.setdefault(r["clip_id"], len(clip_of)) for r in frames])
-    c = clip_idx[px["frame_id"]]
-    ratio = px["gt"].astype(np.float64) / (factor[px["frame_id"]] * px["pred"])
-    order = np.argsort(c, kind="stable")
-    bounds = np.searchsorted(c[order], np.arange(len(clip_of) + 1))
-    ratio = ratio[order]
-    per_clip = np.array([np.median(ratio[a:b]) if b > a else np.nan for a, b in zip(bounds[:-1], bounds[1:])])
-    return per_clip[clip_idx]
-
-
 def score(frames, px, setting: str, correct_focal: bool):
     """Per-frame rows and per-pixel failure under one depth scale per clip."""
     n = len(frames)
     f_true = np.array([r["focal_true"] for r in frames])
     f_pred = np.array([r["focal_pred"] for r in frames])
     factor = f_true / f_pred if correct_focal else np.ones(n)
-    shared = clip_scales(frames, px, factor)
+    shared = clip_scales([r["clip_id"] for r in frames], px["frame_id"], px["pred"], px["gt"], factor)
     own = np.array([r["frame_scale/scale"] for r in frames]) / factor  # median gt / (factor * pred)
     fid = px["frame_id"]
     aligned = (shared * factor)[fid] * px["pred"]

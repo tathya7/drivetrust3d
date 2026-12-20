@@ -20,6 +20,7 @@ ALIGNMENT_LABEL = {
     "frame_scale_shift": "scale and shift fitted per image",
     "frame_scale": "one scale per image",
     "clip_scale": "one scale per clip, shared by all its cameras",
+    "clip_scale_focal": "one scale per clip, after multiplying each image's depth by true / predicted focal length",
 }
 RC = {
     "font.size": 10, "text.color": TEXT, "axes.labelcolor": TEXT_2, "xtick.color": TEXT_2,

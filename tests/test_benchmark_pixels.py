@@ -40,3 +40,30 @@ def test_pooled_runs_must_not_share_scenes(tmp_path):
     write_run(tmp_path / "two", ["scene-a"], night=True)
     with pytest.raises(ValueError, match="scene-a"):
         load_benchmark_pixels([tmp_path / "one", tmp_path / "two"], "clip_scale")
+
+
+def test_focal_corrected_alignment_rescales_each_image_before_the_shared_scale(tmp_path):
+    """Two cameras of one clip see the same depths; the second predicts them twice as far because
+    it reads its lens as twice as narrow (predicted focal 2x the true one)."""
+    folder = tmp_path / "run"
+    folder.mkdir()
+    rows = [{"frame_id": i, "clip_id": "scene-a_000", "scene": "scene-a", "channel": ch, "night": "False",
+             "rain": "False", "focal_true": 100.0, "focal_pred": f, "clip_scale/scale": 1.0, "clip_scale/shift": 0.0}
+            for i, (ch, f) in enumerate([("CAM_FRONT", 100.0), ("CAM_BACK", 200.0)])]
+    with open(folder / "frames.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    gt = np.array([10, 20, 30, 10, 20, 30], np.float32)
+    pred = np.array([5, 10, 15, 10, 20, 30], np.float32)  # half the true depth; doubled on CAM_BACK
+    np.savez(folder / "pixels.npz", frame_id=np.repeat([0, 1], 3).astype(np.int32), pred=pred, gt=gt,
+             conf=np.ones(6, np.float32), motion=np.zeros(6, np.uint8))
+    np.testing.assert_allclose(load_benchmark_pixels(folder, "clip_scale_focal").aligned, gt, rtol=1e-6)
+    shared = load_benchmark_pixels(folder, "clip_scale").aligned  # the stored scale, 1.0: no correction
+    np.testing.assert_allclose(shared, pred)
+
+
+def test_focal_corrected_alignment_needs_focal_columns(tmp_path):
+    write_run(tmp_path / "old", ["scene-a"], night=False)
+    with pytest.raises(ValueError, match="focal"):
+        load_benchmark_pixels(tmp_path / "old", "clip_scale_focal")

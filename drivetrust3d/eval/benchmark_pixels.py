@@ -2,6 +2,14 @@
 
 Both the confidence plot and the uncertainty metrics start from here, so they see the same
 pixels, the same alignment and the same slices.
+
+Besides run_benchmark.py's three alignments there is one derived from the stored pixels:
+clip_scale_focal multiplies each image's depth by its true over predicted focal length, then fits
+one scale per clip as clip_scale does. It uses no LiDAR beyond that shared scale and needs no new
+backbone run: a driving stack knows its intrinsics, and the backbones report the focal length they
+assume. A model that misreads a lens puts that whole camera's depth too far or too near by the
+same factor (scripts/known_intrinsics.py); a per-image scale absorbs this anyway, so the
+correction only matters with a shared scale.
 """
 
 from __future__ import annotations
@@ -13,13 +21,38 @@ from typing import List, Sequence, Tuple, Union
 
 import numpy as np
 
-from drivetrust3d.eval.depth import MIN_ALIGNED_DEPTH
+from drivetrust3d.eval.depth import ALIGNMENTS, MIN_ALIGNED_DEPTH
 from drivetrust3d.gt.motion import BACKGROUND, MOVING_OBJECT, STATIC_OBJECT
 
 # LiDAR range bands, metres; about half of nuScenes' LiDAR pixels are within 10 m.
 DISTANCE_BANDS = ((1.0, 10.0), (10.0, 20.0), (20.0, 40.0), (40.0, 80.0))
 
 Panel = Tuple[str, List[Tuple[str, np.ndarray]]]  # (title, [(group name, pixel mask), ...])
+
+FOCAL_CORRECTED = "clip_scale_focal"
+PIXEL_ALIGNMENTS = ALIGNMENTS + (FOCAL_CORRECTED,)
+
+
+def focal_factors(rows: Sequence[dict]) -> np.ndarray:
+    """Per frame: true over predicted focal length, from frames.csv rows."""
+    if not rows or "focal_pred" not in rows[0]:
+        raise ValueError("frames.csv has no focal_true / focal_pred columns; rerun run_benchmark.py "
+                         "(benchmarks scored before commit cf7e964 lack them)")
+    return np.array([float(r["focal_true"]) / float(r["focal_pred"]) for r in rows])
+
+
+def clip_scales(clip_ids: Sequence[str], frame_id: np.ndarray, pred: np.ndarray, gt: np.ndarray,
+                factor: np.ndarray) -> np.ndarray:
+    """Per frame: median gt / (factor * pred) over the pixels of its clip, i.e. clip_scale for
+    depth multiplied by a per-frame factor. clip_ids: one per frame."""
+    index = {}
+    clip_idx = np.array([index.setdefault(c, len(index)) for c in clip_ids])
+    c = clip_idx[frame_id]
+    order = np.argsort(c, kind="stable")
+    ratio = (gt.astype(np.float64) / (factor[frame_id] * pred))[order]
+    bounds = np.searchsorted(c[order], np.arange(len(index) + 1))
+    per_clip = np.array([np.median(ratio[a:b]) if b > a else np.nan for a, b in zip(bounds[:-1], bounds[1:])])
+    return per_clip[clip_idx]
 
 
 @dataclass
@@ -56,9 +89,14 @@ def load_benchmark_pixels(bench_dirs: Union[Path, Sequence[Path]], alignment: st
             if scene in seen:
                 raise ValueError(f"{scene} is in both {seen[scene]} and {d}; pooled runs must not overlap")
             seen[scene] = d
-        scale = np.array([float(f[f"{alignment}/scale"]) for f in rows])
-        shift = np.array([float(f[f"{alignment}/shift"]) for f in rows])
         fid = px["frame_id"]
+        if alignment == FOCAL_CORRECTED:
+            factor = focal_factors(rows)
+            scale = factor * clip_scales([f["clip_id"] for f in rows], fid, px["pred"], px["gt"], factor)
+            shift = np.zeros(len(rows))
+        else:
+            scale = np.array([float(f[f"{alignment}/scale"]) for f in rows])
+            shift = np.array([float(f[f"{alignment}/shift"]) for f in rows])
         acc = px["accumulated"] if "accumulated" in px.files else np.zeros(len(fid), dtype=bool)
         parts.append((fid + len(frames), px["gt"].astype(np.float64),
                       np.maximum(scale[fid] * px["pred"] + shift[fid], MIN_ALIGNED_DEPTH),
