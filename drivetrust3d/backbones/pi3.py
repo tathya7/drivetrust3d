@@ -42,7 +42,14 @@ from typing import Optional, Sequence, Tuple
 import numpy as np
 
 from drivetrust3d.backbones.base import BackboneOutput
-from drivetrust3d.backbones.images import ImageLike, image_sizes, pick_device, pick_dtype, resize_and_pad
+from drivetrust3d.backbones.images import (
+    ImageLike,
+    image_sizes,
+    input_intrinsics,
+    pick_device,
+    pick_dtype,
+    resize_and_pad,
+)
 
 PIXEL_LIMIT = 255_000
 PATCH_SIZE = 14
@@ -83,21 +90,6 @@ def preprocess(images: Sequence[ImageLike]):
     from PIL import Image
 
     return resize_and_pad(images, input_sizes(image_sizes(images)), Image.Resampling.LANCZOS)
-
-
-def input_intrinsics(intrinsics: Sequence[np.ndarray], source_sizes: Sequence[Tuple[int, int]],
-                     boxes: np.ndarray) -> np.ndarray:
-    """(S, 3, 3): each image's true intrinsics at its source size, resized to its content box and
-    shifted to the box's place in the input."""
-    from drivetrust3d.geometry import resize_intrinsics
-
-    out = []
-    for K, src, (x0, y0, w, h) in zip(intrinsics, source_sizes, boxes):
-        K2 = resize_intrinsics(K, src, (int(w), int(h)))
-        K2[0, 2] += x0
-        K2[1, 2] += y0
-        out.append(K2)
-    return np.stack(out)
 
 
 def pixel_rays(K: np.ndarray, width: int, height: int) -> np.ndarray:

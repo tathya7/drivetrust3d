@@ -38,7 +38,9 @@ def focal_factors(rows: Sequence[dict]) -> np.ndarray:
     if not rows or "focal_pred" not in rows[0]:
         raise ValueError("frames.csv has no focal_true / focal_pred columns; rerun run_benchmark.py "
                          "(benchmarks scored before commit cf7e964 lack them)")
-    return np.array([float(r["focal_true"]) / float(r["focal_pred"]) for r in rows])
+    from drivetrust3d.uncertainty.focal import focal_factor
+
+    return focal_factor([float(r["focal_true"]) for r in rows], [float(r["focal_pred"]) for r in rows])
 
 
 def clip_scales(clip_ids: Sequence[str], frame_id: np.ndarray, pred: np.ndarray, gt: np.ndarray,

@@ -48,6 +48,21 @@ def resize_and_pad(images: Sequence[ImageLike], sizes: Sequence[Tuple[int, int]]
     return torch.stack(tensors), boxes
 
 
+def input_intrinsics(intrinsics: Sequence[np.ndarray], source_sizes: Sequence[Tuple[int, int]],
+                     boxes: np.ndarray) -> np.ndarray:
+    """(S, 3, 3): each image's true intrinsics at its source size, resized to its content box and
+    shifted to the box's place in the input (pixel centres at integer coordinates)."""
+    from drivetrust3d.geometry import resize_intrinsics
+
+    out = []
+    for K, src, (x0, y0, w, h) in zip(intrinsics, source_sizes, boxes):
+        K2 = resize_intrinsics(K, src, (int(w), int(h)))
+        K2[0, 2] += x0
+        K2[1, 2] += y0
+        out.append(K2)
+    return np.stack(out)
+
+
 def image_sizes(images: Sequence[ImageLike]):
     sizes = []
     for image in images:

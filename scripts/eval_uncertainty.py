@@ -1,18 +1,25 @@
-"""Score the backbone's own confidence as an uncertainty estimate, per slice.
+"""Score uncertainty estimates per slice: the backbone's own confidence and the calibrator.
 
     python scripts/eval_uncertainty.py --config configs/experiments/vggt_nuscenes_mini.yaml
-    python scripts/eval_uncertainty.py --config ... --alignment frame_scale_shift
+    python scripts/eval_uncertainty.py --config ... --alignment clip_scale_focal
+    python scripts/eval_uncertainty.py --config configs/experiments/vggt_waymo_val.yaml --alignment clip_scale_focal --calibrate-on configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml
 
 Reads outputs/benchmark/<experiment>/ from run_benchmark.py and writes, next to it:
   uncertainty_<alignment>.md     ranking, failure detection and calibration per slice
-  uncertainty_<alignment>.json   the same numbers, for comparing methods later
-  calibration_<alignment>.png    coverage vs nominal level per slice (on the diagonal = calibrated)
+  uncertainty_<alignment>.json   the same numbers, for comparing methods
+  calibration_<alignment>.png    coverage vs nominal level per slice for the backbone's confidence
 
-Ranking and failure detection use the backbone's confidence as it is. Calibration needs intervals, so
-confidence is mapped to error quantiles per confidence bin (drivetrust3d/eval/uncertainty.py),
-fitted on half the scenes and scored on the other half, then the other way round. A constant
-interval fitted the same way is the no-information baseline. See the module docstring for the
-definitions.
+Interval methods, each mapping a pixel to error quantiles (drivetrust3d/eval/uncertainty.py,
+drivetrust3d/uncertainty/calibrator.py):
+  constant     one interval for every pixel: the no-information baseline
+  backbone     the backbone's confidence, per confidence bin (the v0.1 mapping)
+  calibrator   confidence bin x predicted depth band x camera
+
+Ranking and failure detection use the backbone's confidence as it is, and the calibrator's 90%
+bound. By default every interval method is fitted on half the scenes and scored on the other half,
+then the other way round. With --calibrate-on, they are fitted on all of another benchmark (e.g.
+nuScenes) and scored on this one (e.g. Waymo), to see whether they carry over to another rig;
+the outputs then end in _calibrated-on-<experiments>.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     PIXEL_ALIGNMENTS,
+    BenchmarkPixels,
     backbone_label,
     benchmark_runs,
     load_benchmark_pixels,
@@ -45,35 +53,97 @@ from drivetrust3d.eval.uncertainty import (  # noqa: E402
     log_ratio_error,
     sparsification,
 )
+from drivetrust3d.uncertainty.calibrator import PixelCalibrator  # noqa: E402
 
 N_CALIBRATION_BINS = 20
 I90 = list(LEVELS).index(0.9)
+METHODS = ("constant", "backbone", "calibrator")
+RANKED = ("calibrator",)  # ranked by their 90% bound; the backbone is ranked by its raw confidence
 
 
-def scene_folds(scenes: np.ndarray, night: np.ndarray) -> np.ndarray:
+class Features:
+    """Per-pixel inputs and target of the interval methods; camera as integer codes."""
+
+    def __init__(self, px: BenchmarkPixels):
+        self.conf = px.conf
+        self.depth = px.aligned
+        self.err = log_ratio_error(px.aligned, px.gt)
+        self.camera_names = sorted({f["channel"] for f in px.frames})
+        codes = np.searchsorted(self.camera_names, [f["channel"] for f in px.frames])
+        self.camera = codes[px.frame_id]
+
+    def subset(self, mask: np.ndarray) -> "Features":
+        out = object.__new__(Features)
+        out.conf, out.depth, out.err, out.camera = self.conf[mask], self.depth[mask], self.err[mask], self.camera[mask]
+        out.camera_names = self.camera_names
+        return out
+
+
+class ConfidenceBins:
+    """BinnedQuantiles behind the same table/index interface as PixelCalibrator."""
+
+    def __init__(self, x: Features, n_bins: int):
+        self.model = BinnedQuantiles.fit(x.conf, x.err, LEVELS, n_bins)
+
+    def table(self) -> np.ndarray:
+        return self.model.quantiles
+
+    def index(self, x: Features) -> np.ndarray:
+        return assign_bins(x.conf, self.model.interior_edges)
+
+
+class Calibrator:
+    def __init__(self, x: Features):
+        self.model = PixelCalibrator.fit(x.conf, x.depth, x.err, LEVELS, camera=x.camera,
+                                         camera_names=x.camera_names, n_conf_bins=N_CALIBRATION_BINS)
+
+    def table(self) -> np.ndarray:
+        return self.model.table()
+
+    def index(self, x: Features) -> np.ndarray:
+        return self.model.index(x.conf, x.depth, x.camera, x.camera_names)
+
+
+def fit_method(name: str, x: Features):
+    if name == "constant":
+        return ConfidenceBins(x, 1)
+    if name == "backbone":
+        return ConfidenceBins(x, N_CALIBRATION_BINS)
+    return Calibrator(x)
+
+
+def first_covering(table: np.ndarray, rows: np.ndarray, err: np.ndarray):
+    """Index of the first level whose bound covers each pixel (len(LEVELS) if none), and the 90% bound."""
+    first = np.full(len(err), len(LEVELS), dtype=np.int8)
+    for j in reversed(range(len(LEVELS))):  # bounds grow with level: keep the lowest that covers
+        first[err <= table[rows, j]] = j
+    return first, table[rows, I90].astype(np.float32)
+
+
+def scene_folds(px: BenchmarkPixels) -> np.ndarray:
     """Fold 0 or 1 per pixel: scenes sorted by (night, name) and dealt alternately, so both
     folds get day and night scenes."""
-    names = sorted(set(zip(night, scenes)))
+    frames = [px.frames[i] for i in np.unique(px.frame_id)]
+    names = sorted({(f["night"], f["scene"]) for f in frames})
     fold_of = {scene: i % 2 for i, (_, scene) in enumerate(names)}
-    return np.array([fold_of[s] for s in scenes], dtype=np.int8)
+    per_frame = np.array([fold_of.get(f["scene"], 0) for f in px.frames], dtype=np.int8)
+    return per_frame[px.frame_id]
 
 
-def cross_fitted(conf: np.ndarray, err: np.ndarray, folds: np.ndarray, n_bins: int):
-    """Per pixel, from a model fitted on the other fold: index of the first level whose interval
-    covers it (len(LEVELS) if none), and the 90% bound."""
-    first = np.full(len(err), len(LEVELS), dtype=np.int8)
-    bound90 = np.empty(len(err), dtype=np.float32)
+def cross_fitted(name: str, x: Features, folds: np.ndarray):
+    first = np.empty(len(x.err), dtype=np.int8)
+    bound90 = np.empty(len(x.err), dtype=np.float32)
     for f in (0, 1):
         held_out = folds == f
-        model = BinnedQuantiles.fit(conf[~held_out], err[~held_out], LEVELS, n_bins)
-        b = assign_bins(conf[held_out], model.interior_edges)
-        e = err[held_out]
-        idx = np.full(len(e), len(LEVELS), dtype=np.int8)
-        for j in reversed(range(len(LEVELS))):  # bounds grow with level: keep the lowest that covers
-            idx[e <= model.quantiles[b, j]] = j
-        first[held_out] = idx
-        bound90[held_out] = model.quantiles[b, I90]
+        model = fit_method(name, x.subset(~held_out))
+        test = x.subset(held_out)
+        first[held_out], bound90[held_out] = first_covering(model.table(), model.index(test), test.err)
     return first, bound90
+
+
+def transferred(name: str, x: Features, calibration: Features):
+    model = fit_method(name, calibration)
+    return first_covering(model.table(), model.index(x), x.err)
 
 
 def slice_metrics(mask, abs_rel, log_err, conf, calib) -> dict:
@@ -98,6 +168,10 @@ def slice_metrics(mask, abs_rel, log_err, conf, calib) -> dict:
             "ece": interval_ece(cov, LEVELS),
             "width90": float(np.exp(bound90[mask].astype(np.float64)).mean()),
         }
+        if name in RANKED:
+            b = bound90[mask]
+            sp_m = sparsification(a, b)
+            out[name].update({"auroc": auroc(b, failed), "oracle_gain": sp_m.oracle_gain, "ause": sp_m.ause})
     return out
 
 
@@ -108,37 +182,46 @@ def main() -> None:
     p.add_argument("--alignment", choices=PIXEL_ALIGNMENTS, default="clip_scale")
     p.add_argument("--bench-dir", type=Path, nargs="+", default=[],
                    help="default outputs/benchmark/<experiment>, one per config")
+    p.add_argument("--calibrate-on", type=Path, nargs="+", default=[],
+                   help="fit the interval methods on these experiments instead (same backbone)")
     args = p.parse_args()
 
     bench_dirs, bench, data_label = benchmark_runs(REPO_ROOT, args.config, args.bench_dir)
-    model = backbone_label(REPO_ROOT, args.config)
+    model = backbone_label(REPO_ROOT, [*args.config, *args.calibrate_on])
     px = load_benchmark_pixels(bench_dirs, args.alignment)
     bench.mkdir(parents=True, exist_ok=True)
     abs_rel = np.abs(px.aligned - px.gt) / px.gt
-    log_err = log_ratio_error(px.aligned, px.gt)
-    folds = scene_folds(px.frame_column("scene"), px.frame_column("night"))
-    calib = {
-        "constant": cross_fitted(px.conf, log_err, folds, n_bins=1),
-        "backbone": cross_fitted(px.conf, log_err, folds, n_bins=N_CALIBRATION_BINS),
-    }
+    x = Features(px)
+    a = args.alignment
+    suffix, fitted_on = "", "half the scenes, scored on the other half (both ways)"
+    if args.calibrate_on:
+        cal_dirs, _, cal_label = benchmark_runs(REPO_ROOT, args.calibrate_on)
+        calibration = Features(load_benchmark_pixels(cal_dirs, a))
+        calib = {m: transferred(m, x, calibration) for m in METHODS}
+        del calibration
+        suffix = "_calibrated-on-" + "+".join(Path(c).stem for c in args.calibrate_on)
+        fitted_on = f"all of {cal_label}, scored here"
+    else:
+        folds = scene_folds(px)
+        calib = {m: cross_fitted(m, x, folds) for m in METHODS}
 
     panels = slice_panels(px)
     groups = [("All pixels", "all", np.ones(len(px), dtype=bool))]
     groups += [(title, name, mask) for title, gs in panels for name, mask in gs]
-    results = {name: {"panel": title, **slice_metrics(mask, abs_rel, log_err, px.conf, calib)}
+    results = {name: {"panel": title, **slice_metrics(mask, abs_rel, x.err, px.conf, calib)}
                for title, name, mask in groups}
 
-    a = args.alignment
     meta = {"alignment": a, "images": len(px.frames), "pixels": len(px),
-            "scenes": len(set(px.frame_column("scene"))), "levels": LEVELS.tolist(),
-            "calibration_bins": N_CALIBRATION_BINS, "backbone": model}
-    (bench / f"uncertainty_{a}.json").write_text(json.dumps({"meta": meta, "slices": results}, indent=1))
+            "scenes": len(set(f["scene"] for f in px.frames)), "levels": LEVELS.tolist(),
+            "calibration_bins": N_CALIBRATION_BINS, "backbone": model, "fitted_on": fitted_on}
+    stem = f"uncertainty_{a}{suffix}"
+    (bench / f"{stem}.json").write_text(json.dumps({"meta": meta, "slices": results}, indent=1))
     md = render(results, meta)
-    (bench / f"uncertainty_{a}.md").write_text(md)
-    png = bench / f"calibration_{a}.png"
+    (bench / f"{stem}.md").write_text(md)
+    png = bench / f"calibration_{a}{suffix}.png"
     draw_calibration(panels, results, data_label, meta, png)
     print(md)
-    print(f"Wrote {bench / f'uncertainty_{a}.md'}\nWrote {bench / f'uncertainty_{a}.json'}\nWrote {png}")
+    print(f"Wrote {bench / f'{stem}.md'}\nWrote {bench / f'{stem}.json'}\nWrote {png}")
 
 
 def draw_calibration(panels, results, data_label, meta, out: Path) -> None:
@@ -188,7 +271,7 @@ def draw_calibration(panels, results, data_label, meta, out: Path) -> None:
 def render(results: dict, meta: dict) -> str:
     m = meta["backbone"]
     lines = [
-        f"# {meta['backbone']} confidence as an uncertainty estimate ({meta['alignment']})",
+        f"# {meta['backbone']} uncertainty estimates ({meta['alignment']})",
         "",
         f"{meta['scenes']} scenes, {meta['images']} images, {meta['pixels']:,} LiDAR pixels. "
         "A pixel fails when its depth is off by a factor of 1.25 or more (the complement of δ<1.25).",
@@ -196,33 +279,41 @@ def render(results: dict, meta: dict) -> str:
         "## Ranking and failure detection",
         "",
         "Oracle gain: share of the best possible improvement from discarding the least confident "
-        "pixels first (1 = confidence orders errors perfectly, 0 = no better than discarding at "
+        "pixels first (1 = the score orders errors perfectly, 0 = no better than discarding at "
         "random). AUSE is the gap to that best case in AbsRel units, lower is better. AUROC: "
-        "chance that a failed pixel gets lower confidence than a good one (0.5 = chance).",
+        "chance that a failed pixel looks less certain than a good one (0.5 = chance). "
+        f"\"{m}\" ranks by its raw confidence, the calibrator by its 90% bound.",
         "",
-        "| slice | pixels | AbsRel | failed | oracle gain | AUSE | AUROC |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        f"| slice | pixels | AbsRel | failed | oracle gain, {m} | AUSE, {m} | AUROC, {m} | "
+        "oracle gain, calibrator | AUROC, calibrator |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for name, r in results.items():
+        k = r["calibrator"]
         lines.append(f"| {name} | {r['pixels']:,} | {r['abs_rel']:.3f} | {r['failure_rate']:.1%} | "
-                     f"{r['oracle_gain']:.2f} | {r['ause']:.3f} | {r['auroc']:.2f} |")
+                     f"{r['oracle_gain']:.2f} | {r['ause']:.3f} | {r['auroc']:.2f} | "
+                     f"{k['oracle_gain']:.2f} | {k['auroc']:.2f} |")
     lines += [
         "",
         "## Calibration of 90% intervals",
         "",
-        "Intervals are fitted on half the scenes and scored on the other half (both ways), on "
-        f"all pixels together. \"Constant\" gives every pixel the same interval; \"{m}\" gives "
-        "each confidence bin its own. Coverage should be 90% in every slice. Width is the mean "
-        "factor k such that LiDAR depth lies within [prediction / k, prediction × k]; at equal "
-        "coverage, narrower is better. ECE is the mean |coverage - level| over levels 10%..90%.",
+        f"Intervals are fitted on {meta['fitted_on']}, on all pixels together. \"Constant\" gives "
+        f"every pixel the same interval; \"{m}\" gives each confidence bin its own; the calibrator "
+        "each (confidence bin, predicted depth band, camera) cell. Coverage should be 90% in every "
+        "slice. Width is the mean factor k such that LiDAR depth lies within [prediction / k, "
+        "prediction × k]; at equal coverage, narrower is better. ECE is the mean |coverage - level| "
+        "over levels 10%..90%.",
         "",
-        f"| slice | coverage, constant | coverage, {m} | width, constant | width, {m} | ECE, constant | ECE, {m} |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| slice | " + " | ".join(f"coverage, {n}" for n in ("constant", m, "calibrator")) + " | "
+        + " | ".join(f"width, {n}" for n in ("constant", m, "calibrator")) + " | "
+        + " | ".join(f"ECE, {n}" for n in ("constant", m, "calibrator")) + " |",
+        "|---|" + "---:|" * 9,
     ]
     for name, r in results.items():
-        c, v = r["constant"], r["backbone"]
-        lines.append(f"| {name} | {c['coverage90']:.1%} | {v['coverage90']:.1%} | ×{c['width90']:.2f} | "
-                     f"×{v['width90']:.2f} | {c['ece']:.3f} | {v['ece']:.3f} |")
+        ms = [r["constant"], r["backbone"], r["calibrator"]]
+        lines.append(f"| {name} | " + " | ".join(f"{v['coverage90']:.1%}" for v in ms) + " | "
+                     + " | ".join(f"×{v['width90']:.2f}" for v in ms) + " | "
+                     + " | ".join(f"{v['ece']:.3f}" for v in ms) + " |")
     return "\n".join(lines) + "\n"
 
 
