@@ -35,3 +35,23 @@ def test_nuscenes_source_matches_the_clip_sampler(fake_nuscenes, tmp_path):
     W, H = 518, 294
     truth = src.ground_truth(meta, (W, H), np.tile([0, 0, W, H], (6, 1)), min_depth=1.0)
     assert len(truth) == 6 and truth[0].depth.shape == (H, W)
+
+
+def test_camera_poses_give_the_true_rig_in_the_backbone_input(fake_nuscenes):
+    from drivetrust3d.eval.pose import rig_rotation_errors
+
+    src = NuScenesSource.__new__(NuScenesSource)
+    src.nusc = fake_nuscenes
+    clip = src.clip("scene-0001", 0, {"num_steps": 1, "stride": 1, "clip_stride": 1})
+    meta = {"scene": "scene-0001", "sample_tokens": ["s0"], "steps": clip.steps, "channels": clip.channels}
+    boxes = np.tile([0, 10, 400, 200], (6, 1))  # 200x100 images doubled, 10 px down in the input
+    poses = src.camera_poses(meta, boxes)
+    cams = [fake_nuscenes.get_sample("s0").cameras[ch] for ch in clip.channels]
+    for (T, K), cam in zip(poses, cams):
+        np.testing.assert_allclose(T, cam.cam_to_global)
+        assert K[0, 0] == 200.0 and K[0, 2] == 200.5 and K[1, 2] == 100.5 + 10  # (c + 0.5) * 2 - 0.5
+    # Predicting the true rig exactly, with the same intrinsics, scores zero error.
+    T = np.stack([p[0] for p in poses])
+    K = [p[1] for p in poses]
+    err = rig_rotation_errors(np.linalg.inv(T), T, K, K, clip.steps)
+    np.testing.assert_allclose(err, 0.0, atol=1e-5)

@@ -67,6 +67,21 @@ def place(truth: FrameTruth, box: Sequence[int], canvas_size: Tuple[int, int]) -
     return FrameTruth(pad(truth.depth, 0), pad(truth.motion, BACKGROUND), pad(truth.accumulated, False), truth.focal)
 
 
+def input_camera(cam, box: Sequence[int]) -> Tuple[np.ndarray, np.ndarray]:
+    """(cam_to_global 4x4, intrinsics 3x3 in the backbone input) for a camera placed at box.
+
+    cam: a nuScenes CameraFrame or WaymoCamera (both carry cam_to_global, intrinsics, width,
+    height). box: x0, y0, width, height of the image inside the input.
+    """
+    from drivetrust3d.geometry import resize_intrinsics
+
+    x0, y0, w, h = (int(v) for v in box)
+    K = resize_intrinsics(cam.intrinsics, (cam.width, cam.height), (w, h))
+    K[0, 2] += x0
+    K[1, 2] += y0
+    return np.asarray(cam.cam_to_global, dtype=np.float64), K
+
+
 def _label_map(index_map: np.ndarray, point_labels: np.ndarray) -> np.ndarray:
     out = np.full(index_map.shape, BACKGROUND, dtype=np.uint8)
     hit = index_map >= 0
@@ -124,6 +139,12 @@ class NuScenesSource:
         raw = sample.lidar.load_raw()
         pts = raw[:, :3].astype(np.float64)
         return pts, raw[:, 4].astype(np.int64), self.nusc.annotations(sample.token)
+
+    def camera_poses(self, meta: dict, boxes: np.ndarray) -> List[Tuple[np.ndarray, np.ndarray]]:
+        """Per image of a cached clip: true cam_to_global and intrinsics in the backbone input."""
+        samples = [self.nusc.get_sample(t) for t in meta["sample_tokens"]]
+        return [input_camera(samples[step].cameras[ch], box)
+                for step, ch, box in zip(meta["steps"], meta["channels"], boxes)]
 
     def ground_truth(self, meta: dict, canvas_size, boxes: np.ndarray, min_depth: float,
                      extra_sweeps: Sequence[int] = (), holdout: bool = False,
@@ -217,6 +238,12 @@ class WaymoSource:
         """Waymo labels each segment Day, Dawn/Dusk or Night; Dawn/Dusk counts as day here."""
         c = self.segment(scene).conditions
         return {"night": c["night"], "rain": c["rain"]}
+
+    def camera_poses(self, meta: dict, boxes: np.ndarray) -> List[Tuple[np.ndarray, np.ndarray]]:
+        """Per image of a cached clip: true cam_to_global and intrinsics in the backbone input."""
+        seg = self.segment(meta["scene"])
+        cams = [seg.cameras(ts, with_images=False) for ts in meta["timestamps"]]
+        return [input_camera(cams[step][ch], box) for step, ch, box in zip(meta["steps"], meta["channels"], boxes)]
 
     def ground_truth(self, meta: dict, canvas_size, boxes: np.ndarray, min_depth: float,
                      extra_sweeps: Sequence[int] = (), holdout: bool = False,
