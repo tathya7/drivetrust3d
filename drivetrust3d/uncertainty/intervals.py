@@ -82,14 +82,18 @@ def first_covering(table: np.ndarray, rows: np.ndarray, err: np.ndarray):
     return first, table[rows, I90].astype(np.float32)
 
 
-def scene_folds(px: BenchmarkPixels) -> np.ndarray:
-    """Fold 0 or 1 per pixel: scenes sorted by (night, name) and dealt alternately, so both
-    folds get day and night scenes."""
+def frame_folds(px: BenchmarkPixels) -> np.ndarray:
+    """Fold 0 or 1 per frame: scenes sorted by (night, name) and dealt alternately, so both
+    folds get day and night scenes. Scenes without a scored pixel go to fold 0."""
     frames = [px.frames[i] for i in np.unique(px.frame_id)]
     names = sorted({(f["night"], f["scene"]) for f in frames})
     fold_of = {scene: i % 2 for i, (_, scene) in enumerate(names)}
-    per_frame = np.array([fold_of.get(f["scene"], 0) for f in px.frames], dtype=np.int8)
-    return per_frame[px.frame_id]
+    return np.array([fold_of.get(f["scene"], 0) for f in px.frames], dtype=np.int8)
+
+
+def scene_folds(px: BenchmarkPixels) -> np.ndarray:
+    """Fold 0 or 1 per pixel (frame_folds)."""
+    return frame_folds(px)[px.frame_id]
 
 
 def cross_fitted(name: str, x: Features, folds: np.ndarray):

@@ -1,4 +1,4 @@
-"""Score each cached view's camera orientation against the true rig (drivetrust3d/eval/pose.py).
+"""Score each cached view's camera orientation against the true rig (drivetrust3d/uncertainty/rig.py).
 
     python scripts/score_poses.py --config configs/experiments/vggt_nuscenes_trainval01.yaml
 
@@ -25,10 +25,9 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from drivetrust3d.cache.clip_cache import load_clip  # noqa: E402
 from drivetrust3d.data.sources import open_source  # noqa: E402
-from drivetrust3d.eval.pose import rig_rotation_errors  # noqa: E402
+from drivetrust3d.uncertainty.module import view_confidence  # noqa: E402
+from drivetrust3d.uncertainty.rig import rig_rotation_errors  # noqa: E402
 
-# Each backbone's confidence on a log scale: VGGT's is 1 + exp(x), Pi3X's is the logit x itself.
-LOG_CONFIDENCE = {"vggt": np.log, "pi3x": lambda c: c}
 THRESHOLDS = (10.0, 30.0, 90.0)  # degrees, for the summary
 
 
@@ -54,7 +53,6 @@ def main() -> None:
     if not clip_files:
         sys.exit(f"No cached clips for {exp_path.stem}")
     source = open_source(ds, dataroot)
-    log_conf = LOG_CONFIDENCE[backbone]
 
     rows = []
     for k, path in enumerate(clip_files, 1):
@@ -64,12 +62,12 @@ def main() -> None:
         err = rig_rotation_errors(output.cam_from_world, np.stack([t[0] for t in truth]),
                                   output.intrinsics, [t[1] for t in truth], meta["steps"])
         night = source.conditions(meta["scene"])["night"]
-        for i, (x0, y0, w, h) in enumerate(boxes):
-            conf = output.depth_conf[i, y0:y0 + h, x0:x0 + w]
+        conf = view_confidence(output, backbone)
+        for i in range(len(output)):
             rows.append({"clip_id": meta["clip_id"], "scene": meta["scene"], "step": meta["steps"][i],
                          "channel": meta["channels"][i], "night": night,
                          "rotation_error": round(float(err[i]), 4),
-                         "view_confidence": round(float(np.mean(log_conf(conf.astype(np.float64)))), 6)})
+                         "view_confidence": round(float(conf[i]), 6)})
         if k % 100 == 0 or k == len(clip_files):
             print(f"[{k}/{len(clip_files)}] {meta['clip_id']}", flush=True)
 

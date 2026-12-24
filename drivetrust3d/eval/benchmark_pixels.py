@@ -108,6 +108,21 @@ def load_benchmark_pixels(bench_dirs: Union[Path, Sequence[Path]], alignment: st
     return BenchmarkPixels(frames, fid, gt, aligned, conf, motion, acc)
 
 
+def view_scores(bench_dirs: Sequence[Path], frames: Sequence[dict]) -> Tuple[np.ndarray, np.ndarray]:
+    """Per frame (in the order given): rotation error against the rig and view confidence, from
+    the poses.csv that scripts/score_poses.py writes in each benchmark folder."""
+    table = {}
+    for d in bench_dirs:
+        path = Path(d) / "poses.csv"
+        if not path.exists():
+            raise FileNotFoundError(f"{path} is missing; run scripts/score_poses.py for this experiment first")
+        with open(path) as f:
+            for r in csv.DictReader(f):
+                table[(r["clip_id"], r["step"], r["channel"])] = (float(r["rotation_error"]), float(r["view_confidence"]))
+    rows = [table[(f["clip_id"], str(f["step"]), f["channel"])] for f in frames]
+    return np.array([r[0] for r in rows]), np.array([r[1] for r in rows])
+
+
 def slice_panels(px: BenchmarkPixels) -> List[Panel]:
     """The benchmark's slices, grouped into the panels they are compared within.
 
@@ -174,8 +189,8 @@ def benchmark_runs(repo_root: Path, configs: Sequence[Path], bench_dirs: Sequenc
 BACKBONE_LABEL = {"vggt": "VGGT", "pi3": "π3", "pi3x": "Pi3X"}
 
 
-def backbone_label(repo_root: Path, configs: Sequence[Path]) -> str:
-    """Display name of the backbone the configs score; pooling different backbones is refused."""
+def backbone_key(repo_root: Path, configs: Sequence[Path]) -> str:
+    """The backbone the configs score, as they name it (e.g. vggt); pooling different backbones is refused."""
     import yaml
 
     names = set()
@@ -184,5 +199,10 @@ def backbone_label(repo_root: Path, configs: Sequence[Path]) -> str:
         names.add(yaml.safe_load(path.read_text())["backbone"]["name"])
     if len(names) != 1:
         raise ValueError(f"configs score different backbones: {sorted(names)}")
-    name = names.pop()
+    return names.pop()
+
+
+def backbone_label(repo_root: Path, configs: Sequence[Path]) -> str:
+    """Display name of the backbone the configs score; pooling different backbones is refused."""
+    name = backbone_key(repo_root, configs)
     return BACKBONE_LABEL.get(name, name)

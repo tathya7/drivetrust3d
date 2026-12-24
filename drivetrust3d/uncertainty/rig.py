@@ -1,4 +1,4 @@
-"""Camera orientation error of each view against the true rig, from one moment's images.
+"""Camera level: orientation error of each view against the true rig, from one moment's images.
 
 Within one moment a driving stack knows its cameras' relative poses from calibration, so it never
 needs the backbone's poses there. Comparing the two is still the cheapest pose check there is: a

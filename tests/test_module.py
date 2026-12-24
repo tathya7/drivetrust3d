@@ -1,0 +1,165 @@
+import numpy as np
+import pytest
+
+from drivetrust3d.backbones.base import BackboneOutput
+from drivetrust3d.eval.uncertainty import LEVELS
+from drivetrust3d.uncertainty import TrustModule, lidar_scale, view_confidence
+
+I90 = list(LEVELS).index(0.9)
+CAMERAS = [f"CAM_{i}" for i in range(6)]
+F = 30.0  # true focal length at the input, pixels
+
+
+def yaw(deg):
+    """Rotation about the camera's y axis (down in OpenCV axes): turns the camera left or right."""
+    a = np.radians(deg)
+    return np.array([[np.cos(a), 0.0, np.sin(a)], [0.0, 1.0, 0.0], [-np.sin(a), 0.0, np.cos(a)]])
+
+
+def pose(R, t=(0.0, 0.0, 0.0)):
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, t
+    return T
+
+
+def ring(n=6):
+    """cam_to_rig of n cameras looking out from a ring, one moment."""
+    return np.stack([pose(yaw(360.0 * i / n), (np.cos(i), 0.0, np.sin(i))) for i in range(n)])
+
+
+def clip(cam_to_world_pred, H=20, W=40, seed=0, focal_pred=None, conf=None):
+    """A backbone output whose predicted poses are cam_to_world_pred, with a centred principal point."""
+    S = len(cam_to_world_pred)
+    rng = np.random.default_rng(seed)
+    K = np.tile(np.array([[F, 0.0, (W - 1) / 2], [0.0, F, (H - 1) / 2], [0.0, 0.0, 1.0]]), (S, 1, 1))
+    K_pred = K.copy()
+    if focal_pred is not None:
+        K_pred[:, 0, 0] = K_pred[:, 1, 1] = focal_pred
+    out = BackboneOutput(
+        depth=rng.uniform(1.0, 30.0, (S, H, W)).astype(np.float32),
+        depth_conf=(rng.uniform(1.0, 20.0, (S, H, W)) if conf is None else conf).astype(np.float32),
+        world_points=np.zeros((S, H, W, 3), np.float32), world_points_conf=np.ones((S, H, W), np.float32),
+        cam_from_world=np.linalg.inv(cam_to_world_pred), intrinsics=K_pred)
+    return out, K
+
+
+def fitted(view_conf=None, seed=1):
+    """A module fitted on synthetic pixels: error grows with depth and falls with confidence."""
+    rng = np.random.default_rng(seed)
+    n = 200_000
+    conf = rng.uniform(1.0, 20.0, n)
+    depth = rng.uniform(1.0, 80.0, n)
+    camera = rng.integers(0, len(CAMERAS), n)
+    err = np.abs(rng.normal(0, 0.05 * (1 + depth / 20) * (25 - conf) / 10))
+    if view_conf is None:
+        view_conf = rng.uniform(-5.0, 0.0, 500)  # every test image is more confident than these
+    return TrustModule.fit("vggt", conf, depth, err, camera, CAMERAS, view_conf)
+
+
+def test_depth_is_focal_corrected_and_scaled_and_bounds_come_from_the_calibrator():
+    module = fitted()
+    focal_pred = np.full(6, F)
+    focal_pred[1] = 1.25 * F  # the backbone reads camera 1's lens as narrower than it is
+    out, K = clip(ring(), focal_pred=focal_pred)
+    trust = module.apply(out, K, CAMERAS, scale=2.0)
+
+    factor = np.ones(6)
+    factor[1] = 1 / 1.25
+    np.testing.assert_allclose(trust.focal_factor, factor)
+    depth64 = (factor * 2.0)[:, None, None] * out.depth
+    np.testing.assert_array_equal(trust.depth, depth64.astype(np.float32))
+    camera = np.broadcast_to(np.arange(6)[:, None, None], out.depth.shape)
+    expected = module.calibrator.bounds(out.depth_conf.ravel(), depth64.ravel(), camera.ravel(), CAMERAS)[:, I90]
+    np.testing.assert_array_equal(trust.bound.ravel(), expected.astype(np.float32))
+    assert trust.level == 0.9
+    assert np.all(trust.lower < trust.depth) and np.all(trust.depth < trust.upper)
+    np.testing.assert_allclose(trust.views.lens[1], np.log(1.25))
+    assert np.all(np.isnan(trust.views.rig_error)) and not trust.views.flagged.any()
+
+
+def test_lower_level_gives_narrower_intervals_and_uncalibrated_levels_are_refused():
+    module = fitted()
+    out, K = clip(ring())
+    wide = module.apply(out, K, CAMERAS, scale=1.0)
+    narrow = module.apply(out, K, CAMERAS, scale=1.0, level=0.5)
+    assert np.all(narrow.bound <= wide.bound)
+    with pytest.raises(ValueError):
+        module.apply(out, K, CAMERAS, scale=1.0, level=0.95)
+
+
+def test_padding_is_left_out():
+    module = fitted()
+    out, K = clip(ring())
+    out.content_box = np.tile([0, 0, 40, 20], (6, 1))
+    out.content_box[3] = [5, 4, 30, 12]
+    trust = module.apply(out, K, CAMERAS, scale=1.0)
+    inside = np.zeros((20, 40), bool)
+    inside[4:16, 5:35] = True
+    assert np.all(np.isnan(trust.depth[3][~inside])) and np.all(np.isnan(trust.bound[3][~inside]))
+    assert not np.isnan(trust.depth[3][inside]).any() and not np.isnan(trust.depth[0]).any()
+
+
+def test_lidar_scale_is_the_median_ratio_to_corrected_depth():
+    out, K = clip(ring(), focal_pred=np.full(6, 1.5 * F))
+    lidar = np.zeros(out.depth.shape, np.float32)
+    lidar[:, ::3, ::5] = (out.depth / 1.5 * 3.7)[:, ::3, ::5]  # 3.7 m per unit of corrected depth
+    assert lidar_scale(out, K, lidar) == pytest.approx(3.7, rel=1e-6)
+
+
+def test_a_camera_turned_off_the_rig_is_flagged():
+    module = fitted()
+    rig = ring()
+    world_from_rig = pose(yaw(70.0), (5.0, 0.0, 2.0))  # the backbone's frame is arbitrary
+    pred = world_from_rig @ rig
+    pred[2, :3, :3] = pred[2, :3, :3] @ yaw(45.0)
+    out, K = clip(pred)
+    trust = module.apply(out, K, CAMERAS, scale=1.0, cam_to_rig=rig)
+    np.testing.assert_allclose(trust.views.rig_error, [0, 0, 45, 0, 0, 0], atol=1e-4)
+    assert trust.views.flagged.tolist() == [False, False, True, False, False, False]
+
+
+def test_each_moment_is_aligned_on_its_own():
+    """The rig moves between moments; only the cameras' places within one moment are known."""
+    module = fitted()
+    rig = np.concatenate([ring(), ring()])
+    moved = np.concatenate([np.tile(np.eye(4), (6, 1, 1)), np.tile(pose(yaw(40.0), (3.0, 0.0, 0.0)), (6, 1, 1))])
+    out, K = clip(moved @ rig)
+    channels = CAMERAS + CAMERAS
+    per_moment = module.apply(out, K, channels, scale=1.0, cam_to_rig=rig, steps=[0] * 6 + [1] * 6)
+    np.testing.assert_allclose(per_moment.views.rig_error, 0, atol=1e-4)
+    as_one = module.apply(out, K, channels, scale=1.0, cam_to_rig=rig)
+    assert np.all(as_one.views.rig_error[6:] > 39)
+
+
+def test_images_less_confident_than_most_calibration_images_are_flagged():
+    module = fitted(view_conf=np.linspace(0.0, 10.0, 1001))  # log-confidence of calibration images
+    conf = np.full((6, 20, 40), np.exp(5.0))  # rank 0.5
+    conf[0] = np.exp(0.5)  # rank 0.05
+    out, K = clip(ring(), conf=conf)
+    trust = module.apply(out, K, CAMERAS, scale=1.0)
+    np.testing.assert_allclose(trust.views.confidence, [0.5] + [5.0] * 5, rtol=1e-6)
+    np.testing.assert_allclose(trust.views.confidence_rank, [0.05] + [0.5] * 5, atol=1e-6)
+    assert trust.views.flagged.tolist() == [True] + [False] * 5
+    assert not module.apply(out, K, CAMERAS, scale=1.0, low_confidence=0.01).views.flagged.any()
+
+
+def test_save_and_load_give_the_same_trust(tmp_path):
+    module = fitted()
+    module.save(tmp_path / "models" / "m.json")
+    back = TrustModule.load(tmp_path / "models" / "m.json")
+    out, K = clip(ring())
+    a, b = module.apply(out, K, CAMERAS, scale=1.3), back.apply(out, K, CAMERAS, scale=1.3)
+    np.testing.assert_array_equal(a.bound, b.bound)
+    np.testing.assert_array_equal(a.views.confidence_rank, b.views.confidence_rank)
+    assert back.backbone == "vggt" and back.meta["images"] == 500
+
+
+def test_view_confidence_is_on_each_backbones_log_scale_without_padding():
+    conf = np.full((2, 20, 40), 1.0 + np.e, np.float32)
+    conf[1, :2] = 1e6  # padding rows of image 1
+    out, _ = clip(ring(2), conf=conf)
+    out.content_box = np.array([[0, 0, 40, 20], [0, 2, 40, 18]])
+    np.testing.assert_allclose(view_confidence(out, "vggt"), np.log(1.0 + np.e), rtol=1e-6)
+    np.testing.assert_allclose(view_confidence(out, "pi3x"), 1.0 + np.e, rtol=1e-6)
+    with pytest.raises(ValueError):
+        TrustModule.fit("unknown", np.ones(10), np.ones(10), np.ones(10), np.zeros(10, int), ["A"], np.ones(3))

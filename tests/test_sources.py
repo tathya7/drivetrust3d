@@ -38,7 +38,7 @@ def test_nuscenes_source_matches_the_clip_sampler(fake_nuscenes, tmp_path):
 
 
 def test_camera_poses_give_the_true_rig_in_the_backbone_input(fake_nuscenes):
-    from drivetrust3d.eval.pose import rig_rotation_errors
+    from drivetrust3d.uncertainty.rig import rig_rotation_errors
 
     src = NuScenesSource.__new__(NuScenesSource)
     src.nusc = fake_nuscenes

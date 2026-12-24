@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from drivetrust3d.eval.pose import (
+from drivetrust3d.uncertainty.rig import (
     nearest_rotation,
     principal_point_rotation,
     rig_rotation_errors,

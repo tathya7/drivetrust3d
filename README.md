@@ -7,13 +7,14 @@ a plug-in uncertainty module that tells a driving stack which pixels, poses and 
 
 > Status: v0.1, the benchmark, is tagged `v0.1`: two frozen backbones (VGGT-1B and Pi3X) on 170
 > nuScenes scenes and 50 Waymo segments. v0.2, the uncertainty module, is in progress on the `v0.2`
-> branch: a focal-length correction, a per-rig pixel calibrator, a camera pose check and a
-> downstream test so far.
+> branch: a focal-length correction, a per-rig pixel calibrator, a camera pose check, a
+> downstream test, and one entry point that applies them to a clip so far.
 
 ## v0.2 so far: the uncertainty module
 
 The module sits on a frozen backbone and uses only what a driving stack already has: its cameras'
-calibration, and LiDAR once per rig to fit the calibrator. VGGT is the primary backbone; Pi3X checks
+calibration, LiDAR once per rig to fit the calibrator, and one metric depth scale per clip (from
+LiDAR here, as throughout the benchmark). VGGT is the primary backbone; Pi3X checks
 that the results carry over. Terms are as in v0.1 below: one depth scale per clip, shared by its
 cameras; a pixel fails when its depth is off by a factor of 1.25 or more; AUROC 0.5 is chance.
 
@@ -80,11 +81,11 @@ still buy.
 
 **4. VGGT places the rear cameras facing the wrong way at night.** `scripts/score_poses.py`
 compares each image's predicted camera orientation with the rig's calibration
-(`drivetrust3d/eval/pose.py`). Each clip is first rotated onto the rig by a fit that a minority of
-misread cameras cannot pull, and the tilt that comes from assuming a centred principal point is
-removed (2–3° on nuScenes; 5.5° on Waymo's side cameras, whose principal point sits about 200 px
-above the image centre). A driving stack knows its rig, so it never needs these poses within one
-moment. But a camera placed facing the wrong way is one the model misread, and across moments,
+(`drivetrust3d/uncertainty/rig.py`). Each clip is first rotated onto the rig by a fit that a
+minority of misread cameras cannot pull, and the tilt that comes from assuming a centred principal
+point is removed (2–3° on nuScenes; 5.5° on Waymo's side cameras, whose principal point sits about
+200 px above the image centre). A driving stack knows its rig, so it never needs these poses within
+one moment. But a camera placed facing the wrong way is one the model misread, and across moments,
 without odometry, the poses are what the stack would use.
 Share of images more than 30° off the rig (more than 90° off in brackets):
 
@@ -102,6 +103,38 @@ is scored in each camera's own frame. VGGT's mean confidence over an image flags
 than 30° off with AUROC 0.81 on nuScenes and 0.95 on Waymo. Much of that is night itself: within
 the night scenes it is 0.71 on nuScenes (0.91 on Waymo).
 
+**5. One call per clip.** `TrustModule` (`drivetrust3d/uncertainty/module.py`) puts the pieces
+together. It is fitted once per backbone and rig (`scripts/fit_module.py`, one JSON file of about
+100 KB), then applied to a clip's backbone output with the rig's intrinsics and extrinsics and the
+clip's scale:
+
+```python
+from drivetrust3d.uncertainty import TrustModule
+
+module = TrustModule.load("outputs/models/vggt_nuscenes.json")
+trust = module.apply(output, K, channels, scale, cam_to_rig=extrinsics, steps=steps)
+```
+
+It returns focal-corrected depth in metres with a 90% interval per pixel. Per image it returns the
+lens check, the rig check, the mean confidence ranked against the calibration images, and a flag.
+An image is flagged when it is less confident than 10% of the calibration images, or turned more
+than 30° off the rig. `scripts/check_module.py` fits the module on half the scenes and applies it
+to every cached clip of the other half, then the other way round. All 141M LiDAR pixels of the four
+benchmarks get the same 90% bound as the evaluation above, and the per-image checks match
+`score_poses.py`. Failure rate of the LiDAR pixels in flagged images and in the rest:
+
+| | images flagged | failed, flagged | failed, the rest | failed, all |
+|---|---:|---:|---:|---:|
+| VGGT, nuScenes | 19.5% (night 35.4%) | 43.0% | 23.7% | 27.8% |
+| VGGT, Waymo | 11.8% (night 28.0%) | 34.1% | 10.1% | 12.9% |
+| Pi3X, nuScenes | 10.8% (night 18.2%) | 34.1% | 19.8% | 21.3% |
+| Pi3X, Waymo | 12.0% (night 14.2%) | 11.0% | 8.8% | 9.0% |
+
+For VGGT the flags pick out the night images it misreads. Dropping them leaves 23.7% failed on
+nuScenes, close to dropping 20% of pixels by the calibrator (22.6%). For Pi3X, flagged images are
+worse only at night. By day they are better than the rest (nuScenes 7.9% against 11.8%, Waymo
+4.5% against 5.9%). A fixed share of least-confident images is the wrong rule for Pi3X.
+
 ### Limitations of v0.2 so far
 
 - The calibrator needs LiDAR from each rig to be fitted; across rigs it does not hold.
@@ -109,6 +142,11 @@ the night scenes it is 0.71 on nuScenes (0.91 on Waymo).
   does to planning.
 - The pose check covers one moment per clip. Whether the night orientation errors also corrupt
   ego-motion across moments is untested: the four-moment clips (v0.1, finding 7) are all daytime.
+- The module needs one metric scale per clip. Here it comes from LiDAR, as in the benchmark; a
+  scale from another source has other errors, which the intervals were not fitted on.
+- Intervals are fitted on LiDAR pixels between 1 and 80 m. Sky and farther surfaces get intervals
+  that nothing has checked.
+- The flag thresholds (10% least confident, 30° off the rig) were set by hand, not tuned.
 
 ## v0.1 findings
 
@@ -372,6 +410,17 @@ python scripts/score_poses.py --config configs/experiments/vggt_waymo_val.yaml
 python scripts/downstream.py --config configs/experiments/vggt_waymo_val.yaml
 ```
 
+The module is fitted once per backbone and rig into one JSON file, and checked against the
+evaluation by applying it, fitted on half the scenes, to every cached clip of the other half
+(about 2–3 minutes and 6–7 GB of memory per benchmark):
+
+```bash
+python scripts/fit_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --out outputs/models/vggt_nuscenes.json
+python scripts/fit_module.py --config configs/experiments/vggt_waymo_val.yaml --out outputs/models/vggt_waymo.json
+python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml
+python scripts/check_module.py --config configs/experiments/vggt_waymo_val.yaml
+```
+
 Replace `vggt` with `pi3x` for the other backbone. Pi3X given the true intrinsics runs the
 backbone again, on all clips of 20 day and 20 night scenes, with its own configs and cache
 (`cache/known_k`):
@@ -540,8 +589,9 @@ drivetrust3d/
   gt/           LiDAR projection (with Waymo's rolling shutter), multi-sweep densification, motion labels
   backbones/    thin frozen wrappers: VGGT, π3 and Pi3X
   cache/        backbone outputs, written once per clip
-  eval/         alignment, depth, pose and uncertainty metrics, pixel and view selection, slicing, plot style
-  uncertainty/  the module: focal-length correction, per-rig calibrator, interval methods
+  eval/         alignment, depth and uncertainty metrics, pixel and view selection, slicing, plot style
+  uncertainty/  the module: one entry point (TrustModule), focal-length correction, per-rig calibrator,
+                rig check, interval methods
   baselines/    empty for now: other uncertainty methods to compare against
   corrupt/      empty for now: stress tests (outlier view, dropped camera, noise, blur)
 scripts/        command-line entry points

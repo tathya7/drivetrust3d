@@ -113,15 +113,19 @@ class PixelCalibrator:
         [depth / exp(bound), depth * exp(bound)] with the level's probability."""
         return self.table()[self.index(conf, depth, camera, camera_names)]
 
+    def to_dict(self) -> dict:
+        return {"conf_edges": self.conf_edges.tolist(), "depth_edges": self.depth_edges.tolist(),
+                "cameras": self.cameras, "levels": self.levels.tolist(), "fine": self.fine.tolist(),
+                "coarse": self.coarse.tolist(), "meta": self.meta}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PixelCalibrator":
+        return cls(np.array(d["conf_edges"]), np.array(d["depth_edges"]), d["cameras"], np.array(d["levels"]),
+                   np.array(d["fine"]), np.array(d["coarse"]), d.get("meta", {}))
+
     def to_json(self, path: Union[str, Path]) -> None:
-        Path(path).write_text(json.dumps({
-            "conf_edges": self.conf_edges.tolist(), "depth_edges": self.depth_edges.tolist(),
-            "cameras": self.cameras, "levels": self.levels.tolist(), "fine": self.fine.tolist(),
-            "coarse": self.coarse.tolist(), "meta": self.meta,
-        }))
+        Path(path).write_text(json.dumps(self.to_dict()))
 
     @classmethod
     def from_json(cls, path: Union[str, Path]) -> "PixelCalibrator":
-        d = json.loads(Path(path).read_text())
-        return cls(np.array(d["conf_edges"]), np.array(d["depth_edges"]), d["cameras"], np.array(d["levels"]),
-                   np.array(d["fine"]), np.array(d["coarse"]), d.get("meta", {}))
+        return cls.from_dict(json.loads(Path(path).read_text()))

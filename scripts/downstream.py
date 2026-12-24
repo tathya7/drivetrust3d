@@ -44,6 +44,7 @@ from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     benchmark_runs,
     load_benchmark_pixels,
     slice_panels,
+    view_scores,
 )
 from drivetrust3d.eval.selection import drop_least_trusted, drop_least_trusted_views  # noqa: E402
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, auroc  # noqa: E402
@@ -57,20 +58,6 @@ POSE_FAIL_DEG = 30.0  # a view is badly off the rig beyond this
 VIEW_SHARES = (0.1, 0.2)  # share of views dropped in the pose table
 MIN_BAD_VIEWS = 20  # fewer badly-off views than this: no AUROC for that group
 SEED = 0
-
-
-def view_columns(bench_dirs, frames):
-    """Per frame (in the pooled order): rotation error against the rig and view confidence."""
-    table = {}
-    for d in bench_dirs:
-        path = Path(d) / "poses.csv"
-        if not path.exists():
-            sys.exit(f"{path} is missing; run scripts/score_poses.py for this experiment first")
-        with open(path) as f:
-            for r in csv.DictReader(f):
-                table[(r["clip_id"], r["step"], r["channel"])] = (float(r["rotation_error"]), float(r["view_confidence"]))
-    rows = [table[(f["clip_id"], f["step"], f["channel"])] for f in frames]
-    return np.array([r[0] for r in rows]), np.array([r[1] for r in rows])
 
 
 class Scored:
@@ -222,7 +209,7 @@ def main() -> None:
     for d in bench_dirs:
         with open(Path(d) / "frames.csv") as f:
             frames += list(csv.DictReader(f))
-    rotation_error, view_confidence = view_columns(bench_dirs, frames)
+    rotation_error, view_confidence = view_scores(bench_dirs, frames)
     depth = depth_results(bench_dirs, rotation_error, view_confidence)
     pose = pose_results(frames, rotation_error, view_confidence)
 
