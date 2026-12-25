@@ -24,6 +24,7 @@ from drivetrust3d.backbones.images import ImageLike, image_sizes, pick_device, p
 INPUT_WIDTH = 518
 PATCH_SIZE = 14
 DEFAULT_CHECKPOINT = "facebook/VGGT-1B"
+LAST_LAYER = 23  # the aggregator's 24th and last block; the depth head reads blocks 4, 11, 17 and 23
 
 
 def input_size(width: int, height: int) -> Tuple[int, int]:
@@ -63,6 +64,27 @@ class VGGTBackbone:
 
     def describe(self) -> dict:
         return {"name": self.name, "checkpoint": self.checkpoint, "device": self.device, "dtype": str(self.dtype)}
+
+    def predict_with_tokens(self, images: Sequence[ImageLike], layers: Sequence[int] = (LAST_LAYER,)):
+        """predict, plus the aggregator's patch tokens at the given layers: (S, len(layers), h, w, C)
+        float16, with h x w the patch grid (input size / 14) and C = 2048 (frame and global attention
+        outputs, concatenated as VGGT's heads read them). The tokens are taken by a hook, so the
+        depth is computed exactly as by predict."""
+        captured = {}
+
+        def hook(module, inputs, output):
+            tokens, start = output
+            captured["tokens"] = [tokens[i][0, :, start:].half().cpu() for i in layers]
+
+        handle = self.model.aggregator.register_forward_hook(hook)
+        try:
+            out = self.predict(images)
+        finally:
+            handle.remove()
+        W, H = out.image_size
+        h, w = H // PATCH_SIZE, W // PATCH_SIZE
+        tokens = np.stack([t.numpy() for t in captured["tokens"]], axis=1)
+        return out, tokens.reshape(len(out), len(layers), h, w, tokens.shape[-1])
 
     def predict(self, images: Sequence[ImageLike]) -> BackboneOutput:
         """Run on one clip; frame 0 defines the world frame."""
