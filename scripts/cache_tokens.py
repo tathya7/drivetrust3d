@@ -1,8 +1,9 @@
 """Cache VGGT's patch tokens for clips already in the output cache, for a head trained on frozen features.
 
     python scripts/cache_tokens.py --config configs/experiments/vggt_nuscenes_trainval01.yaml --scenes scene-0001 scene-0005
+    python scripts/cache_tokens.py --config configs/experiments/vggt_nuscenes_trainval01.yaml
 
-Reruns VGGT on each cached clip of the given scenes (the same frames, rebuilt from the dataset) and
+Reruns VGGT on each cached clip of the given scenes (default: every cached scene) (the same frames, rebuilt from the dataset) and
 keeps the aggregator's patch tokens at --layers: (S, layers, h, w, 2048) float16 per clip, under
 <cache_root>/tokens/vggt/<dataset>/<scene>/<clip_id>.npz. One layer is about 3.2 MB per nuScenes
 image. The rerun's depth must match the cached depth (largest relative difference below
@@ -37,7 +38,7 @@ def resolve(path) -> Path:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=Path, required=True, help="a VGGT experiment YAML whose clips are cached")
-    p.add_argument("--scenes", nargs="+", required=True)
+    p.add_argument("--scenes", nargs="+", help="default: every scene in the clip cache")
     p.add_argument("--layers", type=int, nargs="+", default=[LAST_LAYER], help="aggregator blocks, 0-23")
     p.add_argument("--max-depth-diff", type=float, default=1e-3,
                    help="largest relative depth difference from the cache that is accepted")
@@ -50,13 +51,14 @@ def main() -> None:
     ds = yaml.safe_load(resolve(exp["dataset"]).read_text())
     cache_root = resolve(exp["cache_root"])
     clips_dir = cache_root / "vggt" / ds["name"]
+    scenes = args.scenes or sorted(d.name for d in clips_dir.iterdir() if d.is_dir())
     jobs = []
-    for scene in args.scenes:
+    for scene in scenes:
         cached = sorted((clips_dir / scene).glob("*.npz"))
         if not cached:
             sys.exit(f"no cached clips for {scene} in {clips_dir}")
         jobs += [c for c in cached if not tokens_path(cache_root, "vggt", ds["name"], scene, c.stem).exists()]
-    print(f"{len(jobs)} clips to compute in {len(args.scenes)} scenes -> {cache_root / TOKENS_DIR}", flush=True)
+    print(f"{len(jobs)} clips to compute in {len(scenes)} scenes -> {cache_root / TOKENS_DIR}", flush=True)
     if not jobs:
         return
 
