@@ -15,8 +15,8 @@ pixels it scores used as the calibrator's confidence, cross-fitted on the same f
 intervals keep the calibrator's coverage and only its ranking of pixels changes (ranks, because
 each fold is scored by a different head; at deployment the rank is against stored quantiles of
 the head's scores, as TrustModule ranks view confidence). Tokens are read from disk a few clips
-at a time, so the token cache need not fit in memory (all of nuScenes: ~26 GB; peak memory is
-set by the LiDAR pixels and the scoring, ~10 GB for 170 scenes). Writes report.md, results.json and predictions.npz to --out.
+at a time, so the token cache need not fit in memory (all of nuScenes: ~26 GB). All 170 nuScenes
+scenes (30.5M pixels): 33 min on an M-series Mac, peak resident memory 8.4 GB. Writes report.md, results.json and predictions.npz to --out.
 """
 
 from __future__ import annotations
@@ -194,6 +194,8 @@ def train(data, store, n_cameras, train_frames, val_frames, use_tokens, args, de
                 opt.step()
                 running.append(loss.item())
         val = mean_loss(model, data, store, val_frames, use_tokens, device)
+        if device == "mps":
+            torch.mps.empty_cache()  # MPS keeps freed buffers of every batch size seen; the Mac swapped without this
         history.append({"epoch": epoch, "train": float(np.mean(running)), "val": val})
         print(f"  epoch {epoch:2d}: train {np.mean(running):.5f}  val {val:.5f}  ({time.time() - t:.0f} s)", flush=True)
         if val < best:
