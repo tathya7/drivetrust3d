@@ -1,6 +1,7 @@
 """Check the uncertainty module against the evaluation, through the API a driving stack would use.
 
     python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml
+    python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --head-run outputs/head/vggt_nuscenes
 
 For each half of the scenes, the module is fitted on the other half (as fit_module.py fits it) and
 applied to every cached clip of this half with TrustModule.apply: the clip's backbone output, the
@@ -10,6 +11,11 @@ calibrator, its depth the clip_scale_focal alignment, and its per-image checks s
 poses.csv. It then prints the module's coverage, width and failure detection next to the
 evaluation's, and what its per-image flags catch, and writes the same to module_check.md next to
 the benchmark (a pooled folder for several configs).
+
+With --head-run (a scripts/train_head.py output folder), each half's module is the camera-free
+token head trained on the other half with the calibrator fitted with it, applied with the clip's
+cached tokens; its 90% bound must equal train_head.py's "head (tokens) + calibrator", and
+module_check.md goes to that folder.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from drivetrust3d.cache.clip_cache import load_clip  # noqa: E402
+from drivetrust3d.cache.token_cache import load_tokens, tokens_path  # noqa: E402
 from drivetrust3d.data.sources import open_source  # noqa: E402
 from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     FOCAL_CORRECTED,
@@ -37,8 +44,12 @@ from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     view_scores,
 )
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, auroc  # noqa: E402
+from drivetrust3d.uncertainty.calibrator import PixelCalibrator  # noqa: E402
+from drivetrust3d.uncertainty.head import load_head  # noqa: E402
 from drivetrust3d.uncertainty.intervals import Features, cross_fitted, frame_folds, scene_folds  # noqa: E402
-from drivetrust3d.uncertainty.module import LOW_CONFIDENCE, RIG_FLAG_DEG, TrustModule, lidar_scale  # noqa: E402
+from drivetrust3d.uncertainty.module import LOW_CONFIDENCE, RANKS, RIG_FLAG_DEG, TrustModule, lidar_scale  # noqa: E402
+
+HEAD = "head (tokens) + calibrator"  # train_head.py's name for the module with the shipped head
 
 
 def resolve(path) -> Path:
@@ -50,28 +61,42 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=Path, nargs="+", required=True,
                    help="experiment YAML(s) of one backbone and rig; several are pooled")
+    p.add_argument("--head-run", type=Path, help="a train_head.py output folder: check the module with its token head")
     args = p.parse_args()
+    run = resolve(args.head_run) if args.head_run else None
 
     bench_dirs, bench, data_label = benchmark_runs(REPO_ROOT, args.config)
     backbone = backbone_key(REPO_ROOT, args.config)
-    title = f"{backbone_label(REPO_ROOT, args.config)} on {data_label}"
+    title = f"{backbone_label(REPO_ROOT, args.config)} on {data_label}" + (", with the error head" if run else "")
     px = load_benchmark_pixels(bench_dirs, FOCAL_CORRECTED)
     x = Features(px)
     folds, frame_fold = scene_folds(px), frame_folds(px)
     n_frames = len(px.frames)
 
-    print("Evaluation path: cross-fitted calibrator", flush=True)
-    _, ref_bound = cross_fitted("calibrator", x, folds)
     ref_rot, ref_conf = view_scores(bench_dirs, px.frames)
     ref_factor = focal_factors(px.frames)
-
-    print("Module: fitted on each half of the scenes", flush=True)
     modules = []
-    for f in (0, 1):
-        t = x.subset(folds != f)
-        modules.append(TrustModule.fit(backbone, t.conf, t.depth, t.err, t.camera, t.camera_names,
-                                       ref_conf[frame_fold != f]))
-        del t
+    if run:
+        print(f"Evaluation path: {HEAD} from {run}", flush=True)
+        saved = np.load(run / "predictions.npz")
+        if not np.array_equal(saved["fold"], folds):
+            sys.exit(f"{run} scored other pixels or halves than these benchmarks give")
+        ref_bound = saved[HEAD.replace(" ", "_")]
+        print("Module: the head trained on each half and its calibrator", flush=True)
+        for f in (0, 1):
+            stem = run / "heads" / f"tokens_trained_on_half{1 - f}"
+            head, head_meta = load_head(stem.with_suffix(".pt"))
+            modules.append(TrustModule(backbone, PixelCalibrator.from_json(f"{stem}_calibrator.json"),
+                                       np.quantile(ref_conf[frame_fold != f], RANKS), {}, head, head_meta))
+    else:
+        print("Evaluation path: cross-fitted calibrator", flush=True)
+        _, ref_bound = cross_fitted("calibrator", x, folds)
+        print("Module: fitted on each half of the scenes", flush=True)
+        for f in (0, 1):
+            t = x.subset(folds != f)
+            modules.append(TrustModule.fit(backbone, t.conf, t.depth, t.err, t.camera, t.camera_names,
+                                           ref_conf[frame_fold != f]))
+            del t
 
     u = np.concatenate([np.load(Path(d) / "pixels.npz")["u"] for d in bench_dirs]).astype(np.int64)
     v = np.concatenate([np.load(Path(d) / "pixels.npz")["v"] for d in bench_dirs]).astype(np.int64)
@@ -102,8 +127,12 @@ def main() -> None:
             image = px.frame_id[a:b] - g[0]
             lidar = np.zeros(output.depth.shape, dtype=np.float32)
             lidar[image, v[a:b], u[a:b]] = gt[a:b]
+            tokens = None
+            if run:
+                tokens, _ = load_tokens(tokens_path(resolve(exp["cache_root"]), "vggt", ds["name"], meta["scene"],
+                                                    meta["clip_id"]))
             trust = modules[frame_fold[g[0]]].apply(output, K, meta["channels"], lidar_scale(output, K, lidar),
-                                                    cam_to_rig=rig, steps=meta["steps"])
+                                                    cam_to_rig=rig, steps=meta["steps"], tokens=tokens)
             got_bound[a:b] = trust.bound[image, v[a:b], u[a:b]]
             got_depth[a:b] = trust.depth[image, v[a:b], u[a:b]]
             got_rot[g], got_conf[g], got_rank[g] = trust.views.rig_error, trust.views.confidence, trust.views.confidence_rank
@@ -118,9 +147,10 @@ def main() -> None:
              "clips with TrustModule.apply, then the other way round.", "",
              "## Same numbers as the evaluation", ""]
     same = got_bound == ref_bound
+    reference = f"train_head.py's {HEAD}" if run else "eval_uncertainty.py's cross-fitted calibrator"
     rel_depth = np.abs(got_depth.astype(np.float64) - px.aligned) / px.aligned
-    lines += [f"- 90% bound: {same.mean():.4%} of pixels identical to eval_uncertainty.py's cross-fitted "
-              f"calibrator (largest difference {np.nanmax(np.abs(got_bound - ref_bound)):.2g})",
+    lines += [f"- 90% bound: {same.mean():.4%} of pixels identical to {reference} "
+              f"(largest difference {np.nanmax(np.abs(got_bound - ref_bound)):.2g})",
               f"- depth: largest relative difference from clip_scale_focal {np.nanmax(rel_depth):.2g} "
               "(the module returns float32)",
               f"- focal factor: largest relative difference {np.nanmax(np.abs(got_factor / ref_factor - 1)):.2g}",
@@ -134,9 +164,12 @@ def main() -> None:
     b64 = got_bound.astype(np.float64)
     ours = {"coverage90": float(np.mean(err <= b64)), "width90": float(np.exp(b64).mean()),
             "auroc": auroc(b64, failed)}
-    eval_json = bench / f"uncertainty_{FOCAL_CORRECTED}.json"
-    theirs = json.loads(eval_json.read_text())["slices"]["all"].get("calibrator", {}) if eval_json.exists() else {}
-    lines += ["| all pixels | module | eval_uncertainty.py |", "|---|---:|---:|"]
+    if run:
+        theirs = json.loads((run / "results.json").read_text())["slices"]["all"][HEAD]
+    else:
+        eval_json = bench / f"uncertainty_{FOCAL_CORRECTED}.json"
+        theirs = json.loads(eval_json.read_text())["slices"]["all"].get("calibrator", {}) if eval_json.exists() else {}
+    lines += [f"| all pixels | module | {'train_head.py' if run else 'eval_uncertainty.py'} |", "|---|---:|---:|"]
     for key, fmt in (("coverage90", "{:.2%}"), ("width90", "×{:.3f}"), ("auroc", "{:.4f}")):
         lines.append(f"| {key} | {fmt.format(ours[key])} | {fmt.format(theirs[key]) if key in theirs else '–'} |")
 
@@ -162,10 +195,11 @@ def main() -> None:
                      f"{fl.sum() / pm.sum():.1%} | {rate(fl)} | {rate(kept)} | {rate(pm)} |")
 
     md = "\n".join(lines) + "\n"
-    bench.mkdir(parents=True, exist_ok=True)
-    (bench / "module_check.md").write_text(md)
+    out_dir = run or bench
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "module_check.md").write_text(md)
     print("\n" + md)
-    print(f"Wrote {bench / 'module_check.md'}")
+    print(f"Wrote {out_dir / 'module_check.md'}")
 
 
 if __name__ == "__main__":

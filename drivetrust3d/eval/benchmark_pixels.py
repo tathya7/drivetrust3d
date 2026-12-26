@@ -123,6 +123,31 @@ def view_scores(bench_dirs: Sequence[Path], frames: Sequence[dict]) -> Tuple[np.
     return np.array([r[0] for r in rows]), np.array([r[1] for r in rows])
 
 
+NEARER = 0.8  # a return at most this fraction of the pixel's depth counts as nearer
+
+
+def edge_pixels(frame_id, u, v, gt, candidate, half: int) -> np.ndarray:
+    """True where a candidate pixel has a LiDAR return >= 20% nearer within (2 half + 1)^2 px.
+
+    The LiDAR sits higher than the cameras and behind them, so it sees past the edges of near
+    objects: such a return lands on a pixel showing the near object, with the depth behind it.
+    """
+    from scipy.ndimage import minimum_filter
+
+    H, W = int(v.max()) + 1, int(u.max()) + 1
+    edge = np.zeros(len(gt), dtype=bool)
+    order = np.argsort(frame_id, kind="stable")
+    bounds = np.searchsorted(frame_id[order], np.arange(frame_id.max() + 2))
+    for f in np.unique(frame_id[candidate]):
+        idx = order[bounds[f]:bounds[f + 1]]
+        img = np.full((H, W), np.inf, dtype=np.float32)
+        img[v[idx], u[idx]] = gt[idx]
+        nearest = minimum_filter(img, size=2 * half + 1, mode="constant", cval=np.inf)
+        sel = idx[candidate[idx]]
+        edge[sel] = nearest[v[sel], u[sel]] < NEARER * gt[sel]
+    return edge
+
+
 def slice_panels(px: BenchmarkPixels) -> List[Panel]:
     """The benchmark's slices, grouped into the panels they are compared within.
 

@@ -10,11 +10,17 @@ and per camera image, in one call.
     trust.depth, trust.lower, trust.upper    # (S, H, W) metres, a 90% interval per pixel
     trust.views.flagged                      # (S,) camera images not to trust
 
+A module with an error head (head.py, trained by scripts/train_head.py) also needs the backbone's
+patch tokens: output, tokens = backbone.predict_with_tokens(clip.images), then
+module.apply(output, K, ..., tokens=tokens).
+
 It joins the module's three parts, each using only what a driving stack has at run time:
 - camera (focal.py): each image's depth times true / predicted focal length, and the lens check
   |log(predicted / true focal)|;
 - pixel (calibrator.py): an interval on the corrected depth from the backbone's confidence, the
-  depth itself and the camera, calibrated on LiDAR;
+  depth itself and the camera, calibrated on LiDAR. With an error head, the head's score replaces
+  the backbone's confidence: the head reads the backbone's tokens and ranks pixels by error, the
+  calibrator (fitted per rig on pixels the head never trained on) turns its score into intervals;
 - camera (rig.py): how far the backbone places each camera from its known orientation on the rig,
   and the image's mean confidence ranked against the calibration images'.
 
@@ -47,7 +53,9 @@ LOG_CONFIDENCE = {"vggt": np.log, "pi3x": lambda c: c}
 RANKS = np.linspace(0.0, 1.0, 101)  # the calibration images' confidence is kept at these shares
 LOW_CONFIDENCE = 0.1  # flag images less confident than this share of the calibration images
 RIG_FLAG_DEG = 30.0  # flag images whose camera the backbone turns more than this off the rig
-FORMAT = 1
+FORMAT = 2  # 2: an optional error head, saved next to the JSON file
+READS = (1, 2)
+HEAD_SUFFIX = ".head.pt"
 
 
 def view_confidence(output: BackboneOutput, backbone: str) -> np.ndarray:
@@ -113,42 +121,103 @@ class TrustModule:
     calibrator: PixelCalibrator
     view_quantiles: np.ndarray  # the calibration images' view confidence at RANKS
     meta: dict = field(default_factory=dict)
+    head: Optional[object] = None  # head.ErrorHead; with one, the calibrator reads head_score, not the confidence
+    head_meta: dict = field(default_factory=dict)  # as scripts/train_head.py saves it: patch size, camera names, ...
 
     @classmethod
     def fit(cls, backbone: str, conf: np.ndarray, depth: np.ndarray, err: np.ndarray, camera: np.ndarray,
-            camera_names: Sequence[str], view_conf: np.ndarray, meta: Optional[dict] = None) -> "TrustModule":
+            camera_names: Sequence[str], view_conf: np.ndarray, meta: Optional[dict] = None,
+            head=None, head_meta: Optional[dict] = None) -> "TrustModule":
         """Fit on LiDAR-scored calibration data of one backbone and rig.
 
-        Per LiDAR pixel: the backbone's confidence, its focal-corrected depth after the clip's
-        scale (metres), err = |log(depth / LiDAR depth)| and the camera as an index into
-        camera_names. Per calibration image: view_confidence().
+        Per LiDAR pixel: the backbone's confidence (with a head: the head's score, head_score, on
+        pixels it did not train on), its focal-corrected depth after the clip's scale (metres),
+        err = |log(depth / LiDAR depth)| and the camera as an index into camera_names. Per
+        calibration image: view_confidence().
         """
         if backbone not in LOG_CONFIDENCE:
             raise ValueError(f"unknown backbone {backbone!r}; known: {sorted(LOG_CONFIDENCE)}")
         cal = PixelCalibrator.fit(conf, depth, err, LEVELS, camera=camera, camera_names=camera_names,
                                   n_conf_bins=N_CONF_BINS)
         quantiles = np.quantile(np.asarray(view_conf, dtype=np.float64), RANKS)
-        return cls(backbone, cal, quantiles, dict(meta or {}, images=int(len(view_conf))))
+        return cls(backbone, cal, quantiles, dict(meta or {}, images=int(len(view_conf))), head, dict(head_meta or {}))
 
     def save(self, path: Union[str, Path]) -> None:
+        """One JSON file; a head goes next to it as <name>.head.pt."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"format": FORMAT, "backbone": self.backbone, "meta": self.meta,
-                                    "view_quantiles": self.view_quantiles.tolist(),
-                                    "calibrator": self.calibrator.to_dict()}))
+        record = {"format": FORMAT, "backbone": self.backbone, "meta": self.meta,
+                  "view_quantiles": self.view_quantiles.tolist(), "calibrator": self.calibrator.to_dict()}
+        if self.head is not None:
+            from drivetrust3d.uncertainty.head import save_head
+
+            record["head"] = path.stem + HEAD_SUFFIX
+            save_head(path.with_name(record["head"]), self.head, self.head_meta)
+        path.write_text(json.dumps(record))
 
     @classmethod
-    def load(cls, path: Union[str, Path]) -> "TrustModule":
-        d = json.loads(Path(path).read_text())
-        if d.get("format") != FORMAT:
-            raise ValueError(f"{path} has format {d.get('format')}, this code reads {FORMAT}")
+    def load(cls, path: Union[str, Path], device: str = "cpu") -> "TrustModule":
+        path = Path(path)
+        d = json.loads(path.read_text())
+        if d.get("format") not in READS:
+            raise ValueError(f"{path} has format {d.get('format')}, this code reads {READS}")
+        head, head_meta = None, {}
+        if d.get("head"):
+            from drivetrust3d.uncertainty.head import load_head
+
+            head, head_meta = load_head(path.with_name(d["head"]), device)
         return cls(d["backbone"], PixelCalibrator.from_dict(d["calibrator"]), np.array(d["view_quantiles"]),
-                   d.get("meta", {}))
+                   d.get("meta", {}), head, head_meta)
+
+    def head_score(self, output: BackboneOutput, depth: np.ndarray, tokens: np.ndarray,
+                   channels: Sequence[str]) -> np.ndarray:
+        """(S, H, W) float32: minus the head's 90% error quantile (higher = more trusted, as a
+        confidence), NaN outside each image's content.
+
+        depth: the corrected depth in metres, as apply computes it; tokens: (S, h, w, C) or
+        (S, 1, h, w, C) as VGGTBackbone.predict_with_tokens returns them, of the layer the head
+        was trained on.
+        """
+        import torch
+
+        from drivetrust3d.uncertainty.head import bilinear_corners
+
+        tokens = np.asarray(tokens)
+        if tokens.ndim == 5 and tokens.shape[1] == 1:
+            tokens = tokens[:, 0]
+        S, H, W = depth.shape
+        patch = int(self.head_meta.get("patch", 14))
+        if tokens.ndim != 4 or tokens.shape[:3] != (S, H // patch, W // patch):
+            raise ValueError(f"tokens of shape {tokens.shape} for {S} images of {W} x {H} at patch {patch}")
+        grid = tokens.shape[1:3]
+        names = list(self.head_meta.get("camera_names", []))
+        if self.head.n_cameras and any(c not in names for c in channels):
+            raise ValueError(f"the head knows cameras {names}, not {list(channels)}")
+        level = int(np.flatnonzero(np.isclose(self.head.levels.cpu().numpy(), 0.9))[0])
+        device = self.head.levels.device
+        log_conf = LOG_CONFIDENCE[self.backbone]
+        score = np.full((S, H, W), np.nan, dtype=np.float32)
+        with torch.no_grad():
+            for i, (x0, y0, w, h) in enumerate(output.content_boxes()):
+                vv, uu = np.mgrid[y0:y0 + h, x0:x0 + w]
+                u, v = uu.ravel().astype(np.float64), vv.ravel().astype(np.float64)
+                corners, weights = bilinear_corners(u, v, grid, patch)
+                uv = np.stack([(u + 0.5 - x0) / w, (v + 0.5 - y0) / h], 1).astype(np.float32)
+                conf = log_conf(output.depth_conf[i, y0:y0 + h, x0:x0 + w].astype(np.float64)).ravel()
+                dep = np.log(depth[i, y0:y0 + h, x0:x0 + w].astype(np.float64)).ravel()
+                camera = names.index(channels[i]) if self.head.n_cameras else 0
+                inputs = [torch.from_numpy(tokens[i:i + 1]).float(), torch.zeros(len(u), dtype=torch.long),
+                          torch.from_numpy(corners), torch.from_numpy(weights),
+                          torch.from_numpy(conf.astype(np.float32)), torch.from_numpy(dep.astype(np.float32)),
+                          torch.from_numpy(uv), torch.full((len(u),), camera, dtype=torch.long)]
+                q = self.head(*[t.to(device) for t in inputs])
+                score[i, y0:y0 + h, x0:x0 + w] = -q[:, level].cpu().numpy().reshape(h, w)
+        return score
 
     def apply(self, output: BackboneOutput, intrinsics: np.ndarray, channels: Sequence[str], scale: float,
               cam_to_rig: Optional[np.ndarray] = None, steps: Optional[Sequence[int]] = None,
               level: float = 0.9, low_confidence: float = LOW_CONFIDENCE,
-              rig_deg: float = RIG_FLAG_DEG) -> Trust:
+              rig_deg: float = RIG_FLAG_DEG, tokens: Optional[np.ndarray] = None) -> Trust:
         """Trust for one clip of this module's backbone.
 
         intrinsics: (S, 3, 3) each image's true intrinsics at the backbone input
@@ -160,6 +229,7 @@ class TrustModule:
             (the vehicle frame from calibration, or global poses); None skips the rig check.
         steps: the moment of each image; None = all images are of one moment.
         level: one of the calibrated levels (0.1 ... 0.9).
+        tokens: the backbone's patch tokens for this clip; needed if and only if the module has a head.
         """
         levels = self.calibrator.levels
         j = np.flatnonzero(np.isclose(levels, level))
@@ -172,7 +242,13 @@ class TrustModule:
         factor = input_focal_factor(output, intrinsics)
         depth = np.maximum((factor * scale)[:, None, None] * output.depth, MIN_ALIGNED_DEPTH)
         camera = np.broadcast_to(np.arange(S)[:, None, None], (S, H, W))
-        rows = self.calibrator.index(output.depth_conf, depth, camera, list(channels))
+        if self.head is None:
+            conf = output.depth_conf
+        elif tokens is None:
+            raise ValueError("this module has an error head: pass the backbone's tokens (predict_with_tokens)")
+        else:
+            conf = np.nan_to_num(self.head_score(output, depth, tokens, channels))  # padding: any bin, NaN later
+        rows = self.calibrator.index(conf, depth, camera, list(channels))
         bound = self.calibrator.table()[:, j[0]][rows].astype(np.float32)
         depth = depth.astype(np.float32)
         inside = np.zeros((S, H, W), dtype=bool)

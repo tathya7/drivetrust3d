@@ -27,32 +27,19 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from drivetrust3d.eval.benchmark_pixels import backbone_label, benchmark_runs, load_benchmark_pixels  # noqa: E402
+from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
+    NEARER,
+    backbone_label,
+    benchmark_runs,
+    edge_pixels,
+    load_benchmark_pixels,
+)
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, auroc  # noqa: E402
 
 FAR = (40.0, 80.0)
-NEARER = 0.8  # a return at most this fraction of the pixel's depth counts as nearer
 WINDOW_AT_672 = 9  # px across at 672 px input width
 N_BINS = 10
 MIN_PIXELS = 100
-
-
-def edge_pixels(frame_id, u, v, gt, candidate, half: int) -> np.ndarray:
-    """True where a candidate pixel has a LiDAR return >= 20% nearer within (2 half + 1)^2 px."""
-    from scipy.ndimage import minimum_filter
-
-    H, W = int(v.max()) + 1, int(u.max()) + 1
-    edge = np.zeros(len(gt), dtype=bool)
-    order = np.argsort(frame_id, kind="stable")
-    bounds = np.searchsorted(frame_id[order], np.arange(frame_id.max() + 2))
-    for f in np.unique(frame_id[candidate]):
-        idx = order[bounds[f]:bounds[f + 1]]
-        img = np.full((H, W), np.inf, dtype=np.float32)
-        img[v[idx], u[idx]] = gt[idx]
-        nearest = minimum_filter(img, size=2 * half + 1, mode="constant", cval=np.inf)
-        sel = idx[candidate[idx]]
-        edge[sel] = nearest[v[sel], u[sel]] < NEARER * gt[sel]
-    return edge
 
 
 def main() -> None:

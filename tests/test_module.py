@@ -163,3 +163,63 @@ def test_view_confidence_is_on_each_backbones_log_scale_without_padding():
     np.testing.assert_allclose(view_confidence(out, "pi3x"), 1.0 + np.e, rtol=1e-6)
     with pytest.raises(ValueError):
         TrustModule.fit("unknown", np.ones(10), np.ones(10), np.ones(10), np.zeros(10, int), ["A"], np.ones(3))
+
+
+def with_head(seed=2):
+    """A module whose calibrator reads an error head's score; patch 5 gives a 4 x 8 token grid."""
+    import torch
+
+    from drivetrust3d.uncertainty.head import ErrorHead
+
+    torch.manual_seed(seed)
+    head = ErrorHead(0, token_dim=8, hidden=16, embed=8, width=32).eval()
+    rng = np.random.default_rng(seed)
+    n = 200_000
+    score = -rng.uniform(0.0, 1.0, n)
+    depth = rng.uniform(1.0, 80.0, n)
+    err = np.abs(rng.normal(0, 0.05 - score / 5))
+    module = TrustModule.fit("vggt", score, depth, err, rng.integers(0, 6, n), CAMERAS, rng.uniform(-5.0, 0.0, 500),
+                             head=head, head_meta={"patch": 5, "camera_names": []})
+    tokens = rng.normal(size=(6, 1, 4, 8, 8)).astype(np.float16)
+    return module, tokens
+
+
+def test_with_a_head_the_calibrator_reads_the_heads_score_at_each_pixel():
+    import torch
+
+    from drivetrust3d.uncertainty.head import bilinear_corners
+
+    module, tokens = with_head()
+    out, K = clip(ring())
+    out.content_box = np.tile([0, 0, 40, 20], (6, 1))
+    out.content_box[3] = [5, 4, 30, 12]
+    trust = module.apply(out, K, CAMERAS, scale=2.0, tokens=tokens)
+    depth64 = 2.0 * out.depth.astype(np.float64)
+    score = module.head_score(out, depth64, tokens, CAMERAS)
+    camera = np.broadcast_to(np.arange(6)[:, None, None], out.depth.shape)
+    inside = ~np.isnan(trust.bound)
+    expected = module.calibrator.bounds(score[inside], depth64[inside], camera[inside], CAMERAS)[:, I90]
+    np.testing.assert_array_equal(trust.bound[inside], expected.astype(np.float32))
+    assert np.isnan(score[3, 0, 0]) and np.array_equal(np.isnan(score), ~inside)
+
+    u, v = np.array([10.0]), np.array([7.0])  # image 3, inside its content box
+    corners, weights = bilinear_corners(u, v, (4, 8), 5)
+    with torch.no_grad():
+        q = module.head(torch.from_numpy(tokens[3:4, 0]).float(), torch.zeros(1, dtype=torch.long),
+                        torch.from_numpy(corners), torch.from_numpy(weights),
+                        torch.tensor([np.log(out.depth_conf[3, 7, 10])], dtype=torch.float32),
+                        torch.tensor([np.log(depth64[3, 7, 10])], dtype=torch.float32),
+                        torch.tensor([[(10.5 - 5) / 30, (7.5 - 4) / 12]]), torch.zeros(1, dtype=torch.long))
+    np.testing.assert_allclose(score[3, 7, 10], -q[0, I90].item(), rtol=1e-5)
+
+
+def test_a_module_with_a_head_needs_the_tokens_and_saves_the_head(tmp_path):
+    module, tokens = with_head()
+    out, K = clip(ring())
+    with pytest.raises(ValueError):
+        module.apply(out, K, CAMERAS, scale=1.0)
+    module.save(tmp_path / "m.json")
+    assert (tmp_path / "m.head.pt").exists()
+    back = TrustModule.load(tmp_path / "m.json")
+    a, b = module.apply(out, K, CAMERAS, scale=1.3, tokens=tokens), back.apply(out, K, CAMERAS, scale=1.3, tokens=tokens)
+    np.testing.assert_array_equal(a.bound, b.bound)

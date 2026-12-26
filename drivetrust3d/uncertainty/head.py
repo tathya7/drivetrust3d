@@ -3,15 +3,21 @@
 The backbone never trains. Per image, the head maps the aggregator's last-layer patch tokens
 (h x w x 2048, one per 14 x 14 patch) to a small embedding with a 3 x 3 context, reads it at each
 pixel by bilinear interpolation between patch centres, and adds what the calibrator sees (log
-confidence, log corrected depth, camera) plus the pixel's place in the image. It outputs the
+confidence, log corrected depth, optionally the camera) plus the pixel's place in the image. It outputs the
 |log(pred / gt)| quantiles at LEVELS, non-decreasing by construction, trained with the pinball
 loss. With use_tokens=False it is the same network on the per-pixel inputs alone: the control
 that says whether any gain comes from the tokens.
+
+With n_cameras=0 the head has no camera input, so nothing in it belongs to one rig: the camera is
+left to the per-rig calibrator that turns the head's score into intervals (TrustModule), and the
+same head can be applied to another rig's cameras. The pixel's place is relative to the image's
+content box, so padding (Waymo's side cameras) does not move it.
 """
 
 from __future__ import annotations
 
-from typing import Tuple
+from pathlib import Path
+from typing import Tuple, Union
 
 import numpy as np
 import torch
@@ -48,11 +54,13 @@ def inverse_softplus(y: np.ndarray) -> np.ndarray:
 
 
 class ErrorHead(nn.Module):
-    N_PIXEL_INPUTS = 4  # standardised log confidence and log depth, u / W, v / H
+    N_PIXEL_INPUTS = 4  # standardised log confidence and log depth; u, v over the content box
 
-    def __init__(self, n_cameras: int, use_tokens: bool = True, token_dim: int = 2048,
+    def __init__(self, n_cameras: int = 0, use_tokens: bool = True, token_dim: int = 2048,
                  hidden: int = 256, embed: int = 64, width: int = 128):
         super().__init__()
+        self.config = dict(n_cameras=n_cameras, use_tokens=use_tokens, token_dim=token_dim, hidden=hidden,
+                           embed=embed, width=width)
         self.use_tokens = use_tokens
         self.n_cameras = n_cameras
         if use_tokens:
@@ -89,13 +97,36 @@ class ErrorHead(nn.Module):
 
         tokens (B, h, w, C) of the batch's images (ignored without tokens); image (N,) each pixel's
         image in the batch; corners, weights (N, 4) from bilinear_corners; log_conf, log_depth (N,);
-        uv (N, 2) in [0, 1]; camera (N,) integer codes.
+        uv (N, 2) in [0, 1] over the image's content; camera (N,) integer codes (ignored without a
+        camera input).
         """
         scalars = (torch.stack([log_conf, log_depth], 1) - self.input_mean) / self.input_std
-        parts = [scalars, uv, F.one_hot(camera, self.n_cameras).float()]
+        parts = [scalars, uv]
+        if self.n_cameras:
+            parts.append(F.one_hot(camera, self.n_cameras).float())
         if self.use_tokens:
             e = self.embed(tokens)
             B, h, w, E = e.shape
             rows = e.reshape(B * h * w, E)[image[:, None] * (h * w) + corners]  # (N, 4, E)
             parts.insert(0, (rows * weights[..., None]).sum(1))
         return torch.cumsum(F.softplus(self.mlp(torch.cat(parts, 1))), dim=1)
+
+
+FORMAT = 1
+
+
+def save_head(path: Union[str, Path], head: ErrorHead, meta: dict) -> None:
+    """Weights, the constructor's arguments and a JSON-like meta record (camera names, data, ...)."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    state = {k: v.detach().cpu() for k, v in head.state_dict().items()}
+    torch.save({"format": FORMAT, "config": head.config, "state_dict": state, "meta": meta}, path)
+
+
+def load_head(path: Union[str, Path], device: str = "cpu"):
+    """(ErrorHead in eval mode, meta) from save_head."""
+    d = torch.load(path, map_location=device, weights_only=True)
+    if d.get("format") != FORMAT:
+        raise ValueError(f"{path} has format {d.get('format')}, this code reads {FORMAT}")
+    head = ErrorHead(**d["config"])
+    head.load_state_dict(d["state_dict"])
+    return head.to(device).eval(), d["meta"]

@@ -83,6 +83,7 @@ def main() -> None:
         record = {"clip_id": meta["clip_id"], "scene": meta["scene"], "dataset": ds["name"],
                   "channels": meta["channels"], "steps": meta["steps"], "layers": args.layers,
                   "patch_size": PATCH_SIZE, "image_size": list(out.image_size),
+                  "content_boxes": out.content_boxes().tolist(),
                   "depth_max_rel_diff": diff, "backbone": backbone.describe(), "git": git}
         dest = tokens_path(cache_root, "vggt", ds["name"], meta["scene"], meta["clip_id"])
         save_tokens(dest, tokens, record)

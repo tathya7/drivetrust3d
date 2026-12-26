@@ -1,22 +1,33 @@
-"""Train the error head on cached VGGT tokens and score it against the calibrator on the same pixels.
+"""Train the error head on cached VGGT tokens and score it, as TrustModule would use it, against the calibrator.
 
-    python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --out outputs/head/vggt_nuscenes_trial
+    python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --out outputs/head/vggt_nuscenes
+    python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --out outputs/head/vggt_waymo
+    python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes --out outputs/head/vggt_nuscenes_to_waymo
 
 Uses the benchmark's LiDAR pixels of every clip whose tokens scripts/cache_tokens.py has cached
-(or of --scenes only; the 40-scene trial passed the 20 day + 20 night scenes of the known-K run),
-with the focal-corrected depth and one LiDAR scale per clip (clip_scale_focal), as the calibrator
-is scored. Scenes are split into the evaluation's two folds (sorted by night and name, dealt
-alternately); a head trained on one fold scores the other, and the other way round. Within the
-training fold, every fifth scene is held back to stop training when its loss stops falling.
+(or of --scenes only), with the focal-corrected depth and one LiDAR scale per clip
+(clip_scale_focal), as the calibrator is scored. Scenes are split into the evaluation's two halves
+(sorted by night and name, dealt alternately), and each half is scored by a module fitted on the
+other half alone, the way TrustModule is fitted on one rig's LiDAR-scored data and then applied
+to new clips one at a time. The other half's scenes, in the same order, are dealt in turn to
+ROLES: the head trains on 3 of every 5, stops when its loss on the 4th stops falling, and a
+calibrator (calibrator.py) fitted on the 5th turns the head's 90% quantile, the depth band and the
+camera into intervals. No scored scene reaches the head, its early stopping or its calibrator.
+The calibrator alone (the module so far) is fitted on the whole other half.
 
-Two heads are trained: on tokens and per-pixel inputs, and on the per-pixel inputs alone (the
-control). Each is scored as it is, and recalibrated: the rank of its 90% quantile among the
-pixels it scores used as the calibrator's confidence, cross-fitted on the same folds, so its
-intervals keep the calibrator's coverage and only its ranking of pixels changes (ranks, because
-each fold is scored by a different head; at deployment the rank is against stored quantiles of
-the head's scores, as TrustModule ranks view confidence). Tokens are read from disk a few clips
-at a time, so the token cache need not fit in memory (all of nuScenes: ~26 GB). All 170 nuScenes
-scenes (30.5M pixels): 33 min on an M-series Mac, peak resident memory 8.4 GB. Writes report.md, results.json and predictions.npz to --out.
+Three heads (VARIANTS): tokens and the per-pixel inputs without the camera (the head a module
+ships: nothing in it belongs to one rig), the same with the camera, and the per-pixel inputs
+alone (the control: how much of the gain needs the tokens). Every fitted head and its calibrator
+are saved under --out/heads/.
+
+With --heads-from nothing trains: the camera-free heads an earlier run saved (on another rig) are
+applied to these clips raw, through their own rig's calibrator (nothing refitted), and through a
+calibrator refitted here on the other half (the head transfers, the calibrator is per rig).
+
+Tokens are read from disk a few clips at a time, so the token cache need not fit in memory (all of
+nuScenes: ~26 GB). Two heads on all 170 nuScenes scenes (30.5M pixels) took 33 min on an M-series
+Mac at a peak resident memory of 8.4 GB. Writes report.md, results.json, the heads, and
+predictions.npz (each pixel's half and the 90% bound of the calibrator and the shipped head) to --out.
 """
 
 from __future__ import annotations
@@ -43,14 +54,20 @@ from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     FOCAL_CORRECTED,
     BenchmarkPixels,
     benchmark_runs,
+    edge_pixels,
     load_benchmark_pixels,
     slice_panels,
 )
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, LEVELS, auroc, interval_ece  # noqa: E402
-from drivetrust3d.uncertainty.head import ErrorHead, bilinear_corners, pinball_loss  # noqa: E402
-from drivetrust3d.uncertainty.intervals import I90, Features, cross_fitted, first_covering, frame_folds  # noqa: E402
+from drivetrust3d.uncertainty.calibrator import PixelCalibrator  # noqa: E402
+from drivetrust3d.uncertainty.head import ErrorHead, bilinear_corners, load_head, pinball_loss, save_head  # noqa: E402
+from drivetrust3d.uncertainty.intervals import I90, Calibrator, Features, cross_fitted, first_covering, frame_folds  # noqa: E402
 
-VARIANTS = {"tokens": True, "pixels only": False}
+VARIANTS = {"tokens": (True, False), "tokens + camera": (True, True), "pixels only": (False, False)}  # (tokens, camera)
+SHIPPED, CONTROL = "tokens", "pixels only"
+ROLES = ("validation", "train", "calibration", "train", "train")  # dealt in turn to the fitting half's scenes
+EDGE_HALF = 4  # a LiDAR return >= 20% nearer within 4 px (a 9 x 9 window) marks a pixel near an edge
+DROPS = (0.2, 0.5)  # shares of the least trusted pixels dropped in the filtering check
 
 
 def resolve(path) -> Path:
@@ -69,7 +86,9 @@ def keep_frames(px: BenchmarkPixels, keep: np.ndarray):
 
 class TokenStore:
     """Each frame's patch tokens, read from the token cache a few clips at a time: all 170 nuScenes
-    scenes are about 26 GB, more than fits in memory. A clip's frames are consecutive in frames.csv."""
+    scenes are about 26 GB, more than fits in memory. A clip's frames are consecutive in frames.csv.
+    boxes: each frame's content box (x0, y0, width, height) in the input; tokens cached without
+    one are of unpadded images."""
 
     def __init__(self, frames: list, token_files: dict):
         rows_by_clip = {}
@@ -77,6 +96,7 @@ class TokenStore:
             rows_by_clip.setdefault(f["clip_id"], []).append(i)
         self.files, self.first, self.count = [], [], []
         self.clip_of = np.empty(len(frames), dtype=np.int64)
+        self.boxes = np.empty((len(frames), 4), dtype=np.float64)
         grids = set()
         for c, (clip_id, rows) in enumerate(rows_by_clip.items()):
             with np.load(token_files[clip_id]) as data:  # reads only the meta record
@@ -86,6 +106,7 @@ class TokenStore:
                 sys.exit(f"{clip_id}: tokens and frames.csv disagree")
             W, H = meta["image_size"]
             grids.add((H // meta["patch_size"], W // meta["patch_size"], meta["patch_size"]))
+            self.boxes[rows] = meta.get("content_boxes", [[0, 0, W, H]] * len(rows))
             self.files.append(token_files[clip_id])
             self.first.append(rows[0])
             self.count.append(len(rows))
@@ -113,16 +134,17 @@ class TokenStore:
 
 
 class Data:
-    """Per-pixel training inputs as CPU tensors, pixels grouped by frame."""
+    """Per-pixel inputs as CPU tensors, pixels grouped by frame."""
 
-    def __init__(self, px: BenchmarkPixels, x: Features, u, v, grid, patch: int):
+    def __init__(self, px: BenchmarkPixels, x: Features, u, v, store: TokenStore):
         self.starts = np.searchsorted(px.frame_id, np.arange(len(px.frames) + 1))
-        W, H = grid[1] * patch, grid[0] * patch
-        corners, weights = bilinear_corners(u, v, grid, patch)
+        corners, weights = bilinear_corners(u, v, store.grid, store.patch)
         self.corners, self.weights = torch.from_numpy(corners.astype(np.int32)), torch.from_numpy(weights)
+        del corners, weights
+        x0, y0, w, h = (store.boxes[:, k].astype(np.float32)[px.frame_id] for k in range(4))
+        self.uv = torch.from_numpy(np.stack([(u + 0.5 - x0) / w, (v + 0.5 - y0) / h], 1).astype(np.float32))
         self.log_conf = torch.from_numpy(np.log(x.conf).astype(np.float32))
         self.log_depth = torch.from_numpy(np.log(x.depth).astype(np.float32))
-        self.uv = torch.from_numpy(np.stack([(u + 0.5) / W, (v + 0.5) / H], 1).astype(np.float32))
         self.camera = torch.from_numpy(x.camera.astype(np.uint8))
         self.err = torch.from_numpy(x.err.astype(np.float32))
 
@@ -162,12 +184,18 @@ def mean_loss(model, data, store, frames, use_tokens, device, clips_per_block=5)
     return total / count
 
 
-def predict(model, data, store, frames, use_tokens, device, out: np.ndarray, clips_per_block=5) -> None:
+def predict(model, data, store, frames, device, clips_per_block=5):
+    """(pixel indices in ascending order, their quantiles (n, L) float32) for every pixel of the frames' clips."""
     model.eval()
+    idx, q = [], []
     with torch.no_grad():
-        for fr, tok in blocks(store, store.clips(frames), use_tokens, clips_per_block):
-            idx, inputs, _ = data.batch(fr, tok, device)
-            out[idx.numpy()] = model(*inputs).cpu().numpy()
+        for fr, tok in blocks(store, store.clips(frames), model.use_tokens, clips_per_block):
+            i, inputs, _ = data.batch(fr, tok, device)
+            idx.append(i.numpy())
+            q.append(model(*inputs).cpu().numpy())
+    idx, q = np.concatenate(idx), np.concatenate(q)
+    order = np.argsort(idx, kind="stable")
+    return idx[order], q[order]
 
 
 def train(data, store, n_cameras, train_frames, val_frames, use_tokens, args, device):
@@ -203,17 +231,33 @@ def train(data, store, n_cameras, train_frames, val_frames, use_tokens, args, de
         elif epoch - best_epoch >= args.patience:
             break
     model.load_state_dict(best_state)
-    return model, history, best_epoch
+    return model.eval(), history, best_epoch
 
 
-def within_fold_rank(score: np.ndarray, folds: np.ndarray) -> np.ndarray:
-    """Each pixel's rank in [0, 1) among its fold's scores. The two folds are scored by different
-    heads, whose scales differ; ranks put them on one scale (no labels are used), so a calibrator
-    fitted on one fold's ranks applies to the other's."""
-    out = np.empty(len(score))
-    for f in np.unique(folds):
-        m = folds == f
-        out[m] = np.argsort(np.argsort(score[m], kind="stable"), kind="stable") / m.sum()
+def deal_roles(px: BenchmarkPixels, frame_fold: np.ndarray, half: int):
+    """{role: frame indices} for the half's scenes, sorted by (night, name) and dealt in turn to
+    ROLES; and {role: scene names}."""
+    scenes = sorted({(f["night"], f["scene"]) for f, h in zip(px.frames, frame_fold) if h == half})
+    role_of = {scene: ROLES[i % len(ROLES)] for i, (_, scene) in enumerate(scenes)}
+    frames = {r: [] for r in ROLES}
+    for i, f in enumerate(px.frames):
+        if frame_fold[i] == half:
+            frames[role_of[f["scene"]]].append(i)
+    names = {r: sorted(s for s, rr in role_of.items() if rr == r) for r in ROLES}
+    return {r: np.array(v, dtype=np.int64) for r, v in frames.items()}, names
+
+
+def mask_of(idx: np.ndarray, n: int) -> np.ndarray:
+    m = np.zeros(n, dtype=bool)
+    m[idx] = True
+    return m
+
+
+def with_score(x: Features, mask: np.ndarray, q90: np.ndarray) -> Features:
+    """x on the mask's pixels (ascending), the head's 90% quantile as the calibrator's confidence
+    (negated: higher = more trusted, as the backbone's)."""
+    out = x.subset(mask)
+    out.conf = -q90.astype(np.float64)
     return out
 
 
@@ -225,10 +269,45 @@ def slice_metrics(first, bound, score, failed, mask) -> dict:
             "auroc": auroc(score[mask], failed[mask])}
 
 
+def checks(scores: dict, reference: str, err, failed, folds, scene) -> dict:
+    """Does the ranking hold in each half and in each scene, and what does it buy when the least
+    trusted pixels are dropped? scores: lower = more trusted."""
+    out = {"reference": reference, "failed": float(failed.mean()), "methods": {}, "drop": {}}
+    order = np.argsort(scene, kind="stable")
+    cuts = np.flatnonzero(np.r_[True, scene[order][1:] != scene[order][:-1], True])
+    per_scene = {name: [] for name in scores}
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        i = order[a:b]
+        if failed[i].all() or not failed[i].any():
+            continue
+        for name, s in scores.items():
+            per_scene[name].append(auroc(s[i], failed[i]))
+    ref = np.array(per_scene[reference])
+    out["scenes"] = len(ref)
+    for name, s in scores.items():
+        a = np.array(per_scene[name])
+        out["methods"][name] = {"halves": [auroc(s[folds == f], failed[folds == f]) for f in (0, 1)],
+                                "scene_median_auroc": float(np.median(a)),
+                                "scenes_better_than_reference": int((a > ref).sum())}
+    for name, s in {**scores, "oracle (LiDAR)": err}.items():
+        ranked = np.argsort(s, kind="stable")
+        for d in DROPS:
+            kept = ranked[:int(round(len(s) * (1 - d)))]
+            out["drop"].setdefault(f"{d:.0%}", {})[name] = float(failed[kept].mean())
+    return out
+
+
+def head_meta(variant, half, roles, best_epoch, camera_names, data_label, store, device) -> dict:
+    return {"variant": variant, "trained_on_half": half, "data": data_label, "scenes": roles,
+            "best_epoch": best_epoch, "camera_names": camera_names, "token_layers": [23], "patch": store.patch,
+            "token_grid": list(store.grid), "device": device, "git": git_state(REPO_ROOT)}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=Path, nargs="+", required=True, help="VGGT experiment YAML(s) of one rig")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--heads-from", type=Path, help="apply the camera-free heads of this earlier run instead of training")
     p.add_argument("--epochs", type=int, default=40)
     p.add_argument("--patience", type=int, default=6, help="epochs without a better validation loss before stopping")
     p.add_argument("--scenes", nargs="+", help="only these scenes (default: every scene with cached tokens)")
@@ -256,102 +335,178 @@ def main() -> None:
     keep = np.array([f["clip_id"] in token_files and (not args.scenes or f["scene"] in args.scenes)
                      for f in full.frames])
     px, m = keep_frames(full, keep)
-    u, v = u[m].astype(np.float64), v[m].astype(np.float64)
+    u, v = u[m].astype(np.int64), v[m].astype(np.int64)
     del full, m
     x = Features(px)
     n = len(px)
     scenes = sorted({f["scene"] for f in px.frames})
     print(f"{len(scenes)} scenes with tokens, {len(px.frames)} images, {n:,} LiDAR pixels", flush=True)
+    edge = edge_pixels(px.frame_id, u, v, px.gt, np.ones(n, dtype=bool), EDGE_HALF)
 
     store = TokenStore(px.frames, token_files)
-    data = Data(px, x, u, v, store.grid, store.patch)
+    data = Data(px, x, u.astype(np.float64), v.astype(np.float64), store)
     del u, v
     print(f"Tokens: {len(store.files)} clips, patch grid {store.grid}, read from disk while training", flush=True)
     frame_fold = frame_folds(px)
     folds = frame_fold[px.frame_id]
-    night = {f["scene"]: f["night"] for f in px.frames}
-    predictions, training = {}, {}
-    for name, use_tokens in VARIANTS.items():
-        q = np.full((n, len(LEVELS)), np.nan, dtype=np.float32)
-        for f in (0, 1):
-            train_scenes = sorted({px.frames[i]["scene"] for i in np.flatnonzero(frame_fold == 1 - f)},
-                                  key=lambda s: (night[s], s))
-            val_scenes = set(train_scenes[::5])
-            scene_of = np.array([fr["scene"] for fr in px.frames])
-            fit = np.flatnonzero((frame_fold == 1 - f) & ~np.isin(scene_of, list(val_scenes)))
-            val = np.flatnonzero(np.isin(scene_of, list(val_scenes)))
-            test = np.flatnonzero(frame_fold == f)
-            print(f"{name}: train on fold {1 - f} ({len(fit)} images, {len(val)} held back), score fold {f} "
-                  f"({len(test)} images)", flush=True)
-            model, history, best_epoch = train(data, store, len(x.camera_names), fit, val, use_tokens, args, device)
-            predict(model, data, store, test, use_tokens, device, q)
-            training[f"{name}, scored fold {f}"] = {"best_epoch": best_epoch, "history": history,
-                                                    "validation_scenes": sorted(val_scenes)}
-        assert not np.isnan(q).any()
-        predictions[name] = q
+    rows = np.arange(n)
+    methods, training = {}, {}  # methods: name -> (first covering level, 90% bound, ranking score)
+    for name in ("constant", "backbone", "calibrator"):
+        first, bound = cross_fitted(name, x, folds)
+        methods[name] = (first, bound, -x.conf if name == "backbone" else bound)
+
+    if args.heads_from:
+        src = resolve(args.heads_from)
+        for path in sorted((src / "heads").glob("*.pt")):
+            model, hmeta = load_head(path, device)
+            if model.n_cameras:
+                print(f"{path.name}: has a camera input, so it applies to its own rig only; skipped", flush=True)
+                continue
+            label = f"{hmeta['variant']}, {hmeta['data'].split()[0]} half {hmeta['trained_on_half']}"
+            print(f"Applying {path.name}: head ({label})", flush=True)
+            idx, q = predict(model, data, store, np.arange(len(px.frames)), device)
+            assert np.array_equal(idx, rows)
+            first, bound = first_covering(q, rows, x.err)
+            methods[f"head ({label}), raw"] = (first, bound, bound)
+            xs = with_score(x, np.ones(n, dtype=bool), q[:, I90])
+            own = PixelCalibrator.from_json(path.with_name(path.stem + "_calibrator.json"))
+            first, bound = first_covering(own.table(), own.index(xs.conf, xs.depth, xs.camera, xs.camera_names), xs.err)
+            methods[f"head ({label}) + its own calibrator"] = (first, bound, bound)
+            first, bound = cross_fitted("calibrator", xs, folds)
+            methods[f"head ({label}) + calibrator refitted here"] = (first, bound, bound)
+            del q, xs
+        meta_extra = {"heads_from": str(src)}
+    else:
+        for name, (use_tokens, use_camera) in VARIANTS.items():
+            raw, cal = [np.empty(n, dtype=np.int8), np.empty(n, dtype=np.float32)], \
+                [np.empty(n, dtype=np.int8), np.empty(n, dtype=np.float32)]
+            for f in (0, 1):
+                roles, role_scenes = deal_roles(px, frame_fold, 1 - f)
+                test = np.flatnonzero(frame_fold == f)
+                print(f"{name}: fit on half {1 - f} ({len(roles['train'])} images train, {len(roles['validation'])} "
+                      f"stop, {len(roles['calibration'])} calibrate), score half {f} ({len(test)} images)", flush=True)
+                n_cameras = len(x.camera_names) if use_camera else 0
+                model, history, best_epoch = train(data, store, n_cameras, roles["train"], roles["validation"],
+                                                   use_tokens, args, device)
+                ci, cq = predict(model, data, store, roles["calibration"], device)
+                calibrator = Calibrator(with_score(x, mask_of(ci, n), cq[:, I90]))
+                ti, tq = predict(model, data, store, test, device)
+                tm = mask_of(ti, n)
+                raw[0][tm], raw[1][tm] = first_covering(tq, np.arange(len(ti)), x.err[tm])
+                xt = with_score(x, tm, tq[:, I90])
+                cal[0][tm], cal[1][tm] = first_covering(calibrator.table(), calibrator.index(xt), xt.err)
+                stem = f"{name.replace(' + ', '_').replace(' ', '_')}_trained_on_half{1 - f}"
+                save_head(out_dir / "heads" / f"{stem}.pt", model,
+                          head_meta(name, 1 - f, role_scenes, best_epoch, x.camera_names if use_camera else [],
+                                    data_label, store, device))
+                calibrator.model.to_json(out_dir / "heads" / f"{stem}_calibrator.json")
+                training[f"{name}, scored half {f}"] = {"best_epoch": best_epoch, "history": history,
+                                                        "scenes": role_scenes}
+                del model, cq, tq, xt
+                gc.collect()
+            methods[f"head ({name})"] = (raw[0], raw[1], raw[1])
+            methods[f"head ({name}) + calibrator"] = (cal[0], cal[1], cal[1])
+        meta_extra = {}
 
     del data
     gc.collect()
     print("Scoring", flush=True)
     failed = x.err >= np.log(DELTA_THRESHOLD)
-    rows = np.arange(n)
-    methods = {}
-    for name in ("constant", "backbone", "calibrator"):
-        first, bound = cross_fitted(name, x, folds)
-        methods[name] = (first, bound, -x.conf if name == "backbone" else bound)
-    for name, q in predictions.items():
-        first, bound = first_covering(q, rows, x.err)
-        methods[f"head ({name})"] = (first, bound, bound)
-        xr = x.subset(np.ones(n, dtype=bool))
-        xr.conf = -within_fold_rank(q[:, I90], folds)
-        first, bound = cross_fitted("calibrator", xr, folds)
-        methods[f"head ({name}) + calibrator"] = (first, bound, bound)
-
-    groups = [("all", np.ones(n, dtype=bool))] + [(g, mask) for _, gs in slice_panels(px) for g, mask in gs]
+    groups = [("all", np.ones(n, dtype=bool))] + [(g, mask) for _, gs in slice_panels(px) for g, mask in gs] \
+        + [("away from LiDAR edges", ~edge), ("near a LiDAR edge", edge)]
     results = {g: {name: slice_metrics(*m, failed, mask) for name, m in methods.items()} for g, mask in groups}
+    ranked = {"VGGT confidence": -x.conf} | {k: m[2] for k, m in methods.items()
+                                             if k == "calibrator" or "+ calibrator" in k}
+    scene_code = np.unique([f["scene"] for f in px.frames], return_inverse=True)[1][px.frame_id]
+    check = checks(ranked, "calibrator", x.err, failed, folds, scene_code)
 
     meta = {"data": data_label, "scenes": len(scenes), "images": len(px.frames), "pixels": n,
-            "alignment": FOCAL_CORRECTED, "token_grid": list(store.grid), "args": {k: str(v) for k, v in vars(args).items()},
-            "device": device, "git": git_state(REPO_ROOT)}
-    (out_dir / "results.json").write_text(json.dumps({"meta": meta, "slices": results, "training": training}, indent=1))
-    np.savez(out_dir / "predictions.npz", fold=folds, **{k.replace(" ", "_"): q.astype(np.float16)
-                                                         for k, q in predictions.items()})
-    md = render(results, meta, training)
+            "alignment": FOCAL_CORRECTED, "token_grid": list(store.grid), "edge_share": float(edge.mean()),
+            "args": {k: str(v) for k, v in vars(args).items()}, "device": device, "git": git_state(REPO_ROOT),
+            **meta_extra}
+    (out_dir / "results.json").write_text(json.dumps({"meta": meta, "slices": results, "checks": check,
+                                                      "training": training}, indent=1))
+    saved = ["calibrator"] + [k for k in methods if k == f"head ({SHIPPED}) + calibrator"
+                              or (k.startswith(f"head ({SHIPPED},") and k.endswith("refitted here"))]
+    np.savez(out_dir / "predictions.npz", fold=folds,
+             **{k.replace(" ", "_"): methods[k][1] for k in saved})
+    md = render(results, check, meta, training)
     (out_dir / "report.md").write_text(md)
     print("\n" + md)
     print(f"Wrote {out_dir / 'report.md'}")
 
 
-def render(results, meta, training) -> str:
-    cal, ours, ctrl = "calibrator", "head (tokens) + calibrator", "head (pixels only) + calibrator"
-    a = results["all"]
-    lines = [f"# Error head on VGGT tokens: {meta['data']}", "",
-             f"{meta['scenes']} scenes, {meta['images']} images, {meta['pixels']:,} LiDAR pixels, focal-corrected "
-             "depth with one LiDAR scale per clip. Every number is out of fold: heads and calibrators are fitted on "
-             "half the scenes and scored on the other half, both ways. Width: mean interval factor at 90% "
-             "(×1.5 = depth within ×/÷1.5); log width: mean 90% bound in log space.", "",
-             "| method | AUROC | coverage90 | ECE | width90 | log width90 |", "|---|---:|---:|---:|---:|---:|"]
-    for name, r in a.items():
+def table(results: dict, names) -> list:
+    lines = ["| method | AUROC | coverage90 | ECE | width90 | log width90 |", "|---|---:|---:|---:|---:|---:|"]
+    for name in names:
+        r = results["all"][name]
         lines.append(f"| {name} | {r['auroc']:.4f} | {r['coverage90']:.2%} | {r['ece']:.3f} | ×{r['width90']:.3f} | "
                      f"{r['log_width90']:.4f} |")
-    d_auroc = a[ours]["auroc"] - a[cal]["auroc"]
-    d_width = a[ours]["log_width90"] / a[cal]["log_width90"] - 1
-    d_ctrl = a[ctrl]["auroc"] - a[cal]["auroc"]
-    lines += ["", "## Against the bar", "",
-              f"- AUROC: head {a[ours]['auroc']:.4f} vs calibrator {a[cal]['auroc']:.4f} ({d_auroc:+.4f}; bar +0.05). "
-              f"Without tokens: {a[ctrl]['auroc']:.4f} ({d_ctrl:+.4f}).",
-              f"- 90% log width: {d_width:+.1%} vs the calibrator (bar −10%), at coverage {a[ours]['coverage90']:.2%} "
-              f"vs {a[cal]['coverage90']:.2%}. Without tokens: "
-              f"{a[ctrl]['log_width90'] / a[cal]['log_width90'] - 1:+.1%}.",
-              f"- Verdict: {'PASS' if d_auroc >= 0.05 or d_width <= -0.10 else 'below the bar'}.", "",
-              "## By slice (coverage90 / width90 / AUROC)", "",
-              f"| slice | pixels | {cal} | {ours} | {ctrl} |", "|---|---:|---|---|---|"]
+    return lines
+
+
+def render(results, check, meta, training) -> str:
+    a = results["all"]
+    cal = "calibrator"
+    transfer = "heads_from" in meta
+    if transfer:
+        intro = (f"Heads trained on another rig ({meta['heads_from']}) applied to {meta['scenes']} scenes, "
+                 f"{meta['images']} images, {meta['pixels']:,} LiDAR pixels; focal-corrected depth with one LiDAR "
+                 "scale per clip. Raw: the head's own quantiles. Its own calibrator: the one fitted with it on its "
+                 "rig (cameras it never saw get its all-camera cells): nothing refitted. Refitted here: a "
+                 "calibrator on the head's score fitted on one half of these scenes, scoring the other, both ways.")
+    else:
+        intro = (f"{meta['scenes']} scenes, {meta['images']} images, {meta['pixels']:,} LiDAR pixels, focal-corrected "
+                 "depth with one LiDAR scale per clip. Each half of the scenes is scored by a module fitted on the "
+                 "other half alone: the head trains on 3/5 of its scenes, stops on 1/5, and a calibrator fitted on "
+                 "the last 1/5 turns the head's 90% quantile, depth band and camera into intervals. The calibrator "
+                 "row is the module so far (confidence × depth band × camera), fitted on the whole other half.")
+    lines = [f"# Error head on VGGT tokens: {meta['data']}", "", intro,
+             "Width: mean interval factor at 90% (×1.5 = depth within ×/÷1.5); log width: mean 90% bound in log space.",
+             ""] + table(results, list(a))
+    lines += ["", "## Against the bar", ""]
+    if transfer:
+        for name in a:
+            if name.endswith("calibrator refitted here"):
+                lines.append(f"- {name}: AUROC {a[name]['auroc']:.4f} vs this rig's calibrator {a[cal]['auroc']:.4f} "
+                             f"({a[name]['auroc'] - a[cal]['auroc']:+.4f}); log width "
+                             f"{a[name]['log_width90'] / a[cal]['log_width90'] - 1:+.1%} at coverage "
+                             f"{a[name]['coverage90']:.2%}.")
+            elif name.endswith(", raw") or name.endswith("its own calibrator"):
+                lines.append(f"- {name}, nothing refitted: coverage {a[name]['coverage90']:.2%}, ECE "
+                             f"{a[name]['ece']:.3f}.")
+    else:
+        ours, ctrl, cam = f"head ({SHIPPED}) + calibrator", f"head ({CONTROL}) + calibrator", "head (tokens + camera) + calibrator"
+        d_auroc = a[ours]["auroc"] - a[cal]["auroc"]
+        d_width = a[ours]["log_width90"] / a[cal]["log_width90"] - 1
+        lines += [f"- AUROC: head {a[ours]['auroc']:.4f} vs calibrator {a[cal]['auroc']:.4f} ({d_auroc:+.4f}; bar +0.05). "
+                  f"Without tokens: {a[ctrl]['auroc']:.4f} ({a[ctrl]['auroc'] - a[cal]['auroc']:+.4f}). With the camera "
+                  f"as an input too: {a[cam]['auroc']:.4f}.",
+                  f"- 90% log width: {d_width:+.1%} vs the calibrator (bar −10%), at coverage {a[ours]['coverage90']:.2%} "
+                  f"vs {a[cal]['coverage90']:.2%}. Without tokens: {a[ctrl]['log_width90'] / a[cal]['log_width90'] - 1:+.1%}.",
+                  f"- Verdict: {'PASS' if d_auroc >= 0.05 or d_width <= -0.10 else 'below the bar'}."]
+    lines += ["", f"## Checks ({check['scenes']} scenes with failed and good pixels; {check['failed']:.1%} of pixels failed)", "",
+              "| method | AUROC half 0 | half 1 | median scene AUROC | scenes better than the calibrator | "
+              + " | ".join(f"failed after dropping {d}" for d in check["drop"]) + " |",
+              "|---|---:|---:|---:|---:|" + "---:|" * len(check["drop"])]
+    for name, r in check["methods"].items():
+        lines.append(f"| {name} | {r['halves'][0]:.3f} | {r['halves'][1]:.3f} | {r['scene_median_auroc']:.3f} | "
+                     f"{r['scenes_better_than_reference']} | "
+                     + " | ".join(f"{check['drop'][d][name]:.1%}" for d in check["drop"]) + " |")
+    lines.append("| oracle (LiDAR) | | | | | " + " | ".join(f"{check['drop'][d]['oracle (LiDAR)']:.1%}"
+                                                       for d in check["drop"]) + " |")
+    shown = [cal] + [k for k in a if k.startswith("head (") and "calibrator" in k and "its own" not in k]
+    lines += ["", "## By slice (coverage90 / width90 / AUROC)", "",
+              f"Near a LiDAR edge: a return at least 20% nearer within {EDGE_HALF} px ({meta['edge_share']:.1%} of "
+              "pixels), where LiDAR sees past a near object's edge and the 'truth' may be the surface behind.", "",
+              "| slice | pixels | " + " | ".join(shown) + " |", "|---|---:|" + "---|" * len(shown)]
     for g, r in results.items():
-        cells = [f"{r[k]['coverage90']:.1%} / ×{r[k]['width90']:.2f} / {r[k]['auroc']:.3f}" for k in (cal, ours, ctrl)]
+        cells = [f"{r[k]['coverage90']:.1%} / ×{r[k]['width90']:.2f} / {r[k]['auroc']:.3f}" for k in shown]
         lines.append(f"| {g} | {r[cal]['pixels']:,} | " + " | ".join(cells) + " |")
-    lines += ["", "## Training", "", "| head | best epoch | validation loss |", "|---|---:|---:|"]
-    for k, t in training.items():
-        lines.append(f"| {k} | {t['best_epoch']} | {t['history'][t['best_epoch']]['val']:.5f} |")
+    if training:
+        lines += ["", "## Training", "", "| head | best epoch | validation loss |", "|---|---:|---:|"]
+        for k, t in training.items():
+            lines.append(f"| {k} | {t['best_epoch']} | {t['history'][t['best_epoch']]['val']:.5f} |")
     return "\n".join(lines) + "\n"
 
 

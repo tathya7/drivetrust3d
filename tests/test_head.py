@@ -2,7 +2,7 @@ import numpy as np
 import torch
 
 from drivetrust3d.eval.uncertainty import LEVELS
-from drivetrust3d.uncertainty.head import ErrorHead, bilinear_corners, pinball_loss
+from drivetrust3d.uncertainty.head import ErrorHead, bilinear_corners, load_head, pinball_loss, save_head
 
 P = 14
 
@@ -83,3 +83,23 @@ def test_the_head_learns_an_error_that_only_the_tokens_show():
             opt.step()
         final[use_tokens] = loss.item()
     assert final[True] < 0.85 * final[False]
+
+
+def test_a_head_without_a_camera_input_ignores_the_camera():
+    torch.manual_seed(0)
+    head = ErrorHead(0, token_dim=8)
+    x = inputs()
+    other = x[:7] + [torch.zeros_like(x[7]) + 5]
+    torch.testing.assert_close(head(*x), head(*other))
+
+
+def test_a_saved_head_gives_the_same_quantiles(tmp_path):
+    torch.manual_seed(0)
+    head = ErrorHead(6, token_dim=8)
+    head.start_from(np.abs(np.random.default_rng(1).normal(0, 0.2, 1000)),
+                    np.random.default_rng(4).normal(size=50), np.random.default_rng(5).normal(size=50))
+    save_head(tmp_path / "h.pt", head, {"variant": "tokens", "camera_names": ["A", "B"]})
+    loaded, meta = load_head(tmp_path / "h.pt")
+    assert meta["camera_names"] == ["A", "B"] and loaded.n_cameras == 6
+    head.eval()
+    torch.testing.assert_close(loaded(*inputs()), head(*inputs()))
