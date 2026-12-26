@@ -3,6 +3,7 @@
     python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --out outputs/head/vggt_nuscenes
     python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --out outputs/head/vggt_waymo
     python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes --out outputs/head/vggt_nuscenes_to_waymo
+    python scripts/train_head.py --config ... --variants tokens "pixels only" --train-share 0.5 --train-subset 1 --out ...
 
 Uses the benchmark's LiDAR pixels of every clip whose tokens scripts/cache_tokens.py has cached
 (or of --scenes only), with the focal-corrected depth and one LiDAR scale per clip
@@ -19,6 +20,10 @@ Three heads (VARIANTS): tokens and the per-pixel inputs without the camera (the 
 ships: nothing in it belongs to one rig), the same with the camera, and the per-pixel inputs
 alone (the control: how much of the gain needs the tokens). Every fitted head and its calibrator
 are saved under --out/heads/.
+
+For a learning curve, --train-share 1/k trains each head on one of k disjoint subsets of its
+training scenes (--train-subset picks which); the scenes that stop training, calibrate and are
+scored do not change.
 
 With --heads-from nothing trains: the camera-free heads an earlier run saved (on another rig) are
 applied to these clips raw, through their own rig's calibrator (nothing refitted), and through a
@@ -234,16 +239,25 @@ def train(data, store, n_cameras, train_frames, val_frames, use_tokens, args, de
     return model.eval(), history, best_epoch
 
 
-def deal_roles(px: BenchmarkPixels, frame_fold: np.ndarray, half: int):
+def deal_roles(px: BenchmarkPixels, frame_fold: np.ndarray, half: int, train_share: float = 1.0,
+               train_subset: int = 0):
     """{role: frame indices} for the half's scenes, sorted by (night, name) and dealt in turn to
-    ROLES; and {role: scene names}."""
+    ROLES; and {role: scene names}. With train_share 1/k, the training scenes, in the same order,
+    are dealt in turn to k subsets: subset train_subset trains, the others are "unused"."""
     scenes = sorted({(f["night"], f["scene"]) for f, h in zip(px.frames, frame_fold) if h == half})
     role_of = {scene: ROLES[i % len(ROLES)] for i, (_, scene) in enumerate(scenes)}
-    frames = {r: [] for r in ROLES}
+    k = int(round(1 / train_share))
+    if not np.isclose(k * train_share, 1.0) or not 0 <= train_subset < k:
+        raise ValueError(f"train share {train_share} must be 1/k with 0 <= train subset < k")
+    for j, scene in enumerate([s for _, s in scenes if role_of[s] == "train"]):
+        if j % k != train_subset:
+            role_of[scene] = "unused"
+    kinds = tuple(dict.fromkeys(ROLES)) + ("unused",)
+    frames = {r: [] for r in kinds}
     for i, f in enumerate(px.frames):
         if frame_fold[i] == half:
             frames[role_of[f["scene"]]].append(i)
-    names = {r: sorted(s for s, rr in role_of.items() if rr == r) for r in ROLES}
+    names = {r: sorted(s for s, rr in role_of.items() if rr == r) for r in kinds}
     return {r: np.array(v, dtype=np.int64) for r, v in frames.items()}, names
 
 
@@ -316,6 +330,10 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--variants", nargs="+", choices=list(VARIANTS), default=list(VARIANTS), help="heads to train")
+    p.add_argument("--train-share", type=float, default=1.0, help="1/k: train on one of k subsets of the training scenes")
+    p.add_argument("--train-subset", type=int, default=0, help="which of the k subsets")
+    p.add_argument("--no-predictions", action="store_true", help="skip predictions.npz (~9 bytes per pixel)")
     p.add_argument("--device", default="auto")
     args = p.parse_args()
     device = pick_device(args.device)
@@ -377,11 +395,12 @@ def main() -> None:
             del q, xs
         meta_extra = {"heads_from": str(src)}
     else:
-        for name, (use_tokens, use_camera) in VARIANTS.items():
+        for name in args.variants:
+            use_tokens, use_camera = VARIANTS[name]
             raw, cal = [np.empty(n, dtype=np.int8), np.empty(n, dtype=np.float32)], \
                 [np.empty(n, dtype=np.int8), np.empty(n, dtype=np.float32)]
             for f in (0, 1):
-                roles, role_scenes = deal_roles(px, frame_fold, 1 - f)
+                roles, role_scenes = deal_roles(px, frame_fold, 1 - f, args.train_share, args.train_subset)
                 test = np.flatnonzero(frame_fold == f)
                 print(f"{name}: fit on half {1 - f} ({len(roles['train'])} images train, {len(roles['validation'])} "
                       f"stop, {len(roles['calibration'])} calibrate), score half {f} ({len(test)} images)", flush=True)
@@ -428,8 +447,8 @@ def main() -> None:
                                                       "training": training}, indent=1))
     saved = ["calibrator"] + [k for k in methods if k == f"head ({SHIPPED}) + calibrator"
                               or (k.startswith(f"head ({SHIPPED},") and k.endswith("refitted here"))]
-    np.savez(out_dir / "predictions.npz", fold=folds,
-             **{k.replace(" ", "_"): methods[k][1] for k in saved})
+    if not args.no_predictions:
+        np.savez(out_dir / "predictions.npz", fold=folds, **{k.replace(" ", "_"): methods[k][1] for k in saved})
     md = render(results, check, meta, training)
     (out_dir / "report.md").write_text(md)
     print("\n" + md)
@@ -461,6 +480,10 @@ def render(results, check, meta, training) -> str:
                  "other half alone: the head trains on 3/5 of its scenes, stops on 1/5, and a calibrator fitted on "
                  "the last 1/5 turns the head's 90% quantile, depth band and camera into intervals. The calibrator "
                  "row is the module so far (confidence × depth band × camera), fitted on the whole other half.")
+        share = float(meta["args"]["train_share"])
+        if share < 1:
+            intro += (f" Learning curve: each head trains on 1/{round(1 / share)} of those training scenes "
+                      f"(subset {meta['args']['train_subset']}); stopping, calibration and scoring scenes are unchanged.")
     lines = [f"# Error head on VGGT tokens: {meta['data']}", "", intro,
              "Width: mean interval factor at 90% (×1.5 = depth within ×/÷1.5); log width: mean 90% bound in log space.",
              ""] + table(results, list(a))
@@ -477,14 +500,16 @@ def render(results, check, meta, training) -> str:
                              f"{a[name]['ece']:.3f}.")
     else:
         ours, ctrl, cam = f"head ({SHIPPED}) + calibrator", f"head ({CONTROL}) + calibrator", "head (tokens + camera) + calibrator"
-        d_auroc = a[ours]["auroc"] - a[cal]["auroc"]
-        d_width = a[ours]["log_width90"] / a[cal]["log_width90"] - 1
-        lines += [f"- AUROC: head {a[ours]['auroc']:.4f} vs calibrator {a[cal]['auroc']:.4f} ({d_auroc:+.4f}; bar +0.05). "
-                  f"Without tokens: {a[ctrl]['auroc']:.4f} ({a[ctrl]['auroc'] - a[cal]['auroc']:+.4f}). With the camera "
-                  f"as an input too: {a[cam]['auroc']:.4f}.",
-                  f"- 90% log width: {d_width:+.1%} vs the calibrator (bar −10%), at coverage {a[ours]['coverage90']:.2%} "
-                  f"vs {a[cal]['coverage90']:.2%}. Without tokens: {a[ctrl]['log_width90'] / a[cal]['log_width90'] - 1:+.1%}.",
-                  f"- Verdict: {'PASS' if d_auroc >= 0.05 or d_width <= -0.10 else 'below the bar'}."]
+        if ours in a:
+            d_auroc = a[ours]["auroc"] - a[cal]["auroc"]
+            d_width = a[ours]["log_width90"] / a[cal]["log_width90"] - 1
+            lines += [f"- AUROC: head {a[ours]['auroc']:.4f} vs calibrator {a[cal]['auroc']:.4f} ({d_auroc:+.4f}; bar +0.05)."
+                      + (f" Without tokens: {a[ctrl]['auroc']:.4f} ({a[ctrl]['auroc'] - a[cal]['auroc']:+.4f})." if ctrl in a else "")
+                      + (f" With the camera as an input too: {a[cam]['auroc']:.4f}." if cam in a else ""),
+                      f"- 90% log width: {d_width:+.1%} vs the calibrator (bar −10%), at coverage {a[ours]['coverage90']:.2%} "
+                      f"vs {a[cal]['coverage90']:.2%}."
+                      + (f" Without tokens: {a[ctrl]['log_width90'] / a[cal]['log_width90'] - 1:+.1%}." if ctrl in a else ""),
+                      f"- Verdict: {'PASS' if d_auroc >= 0.05 or d_width <= -0.10 else 'below the bar'}."]
     lines += ["", f"## Checks ({check['scenes']} scenes with failed and good pixels; {check['failed']:.1%} of pixels failed)", "",
               "| method | AUROC half 0 | half 1 | median scene AUROC | scenes better than the calibrator | "
               + " | ".join(f"failed after dropping {d}" for d in check["drop"]) + " |",
