@@ -42,3 +42,16 @@ def test_jitter_keeps_shape_and_range_and_is_reproducible():
     assert a.shape == batch.shape and float(a.min()) >= 0 and float(a.max()) <= 1
     torch.testing.assert_close(a, b)
     assert not torch.allclose(a, batch)
+
+
+def test_robustvggt_scores_a_view_like_the_reference_highest():
+    from drivetrust3d.baselines.robustvggt import feature_scores, min_max
+
+    rng = np.random.default_rng(0)
+    base = rng.normal(size=(1, 3, 4, 2048))
+    tokens = np.concatenate([base, base + 0.1 * rng.normal(size=base.shape), rng.normal(size=base.shape)])
+    raw = feature_scores(tokens)
+    t = tokens[..., 1024:].reshape(3, 12, 1024)
+    t = t / np.linalg.norm(t, axis=-1, keepdims=True)
+    np.testing.assert_allclose(raw, [np.mean(t[i] @ t[0].T) for i in range(3)])
+    assert raw[1] > raw[2] and min_max(raw)[2] == 0.0

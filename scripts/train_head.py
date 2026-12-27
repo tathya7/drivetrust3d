@@ -552,9 +552,10 @@ def main() -> None:
             **meta_extra}
     (out_dir / "results.json").write_text(json.dumps({"meta": meta, "slices": results, "checks": check,
                                                       "training": training}, indent=1))
-    baselines = {f"head ({v}) + calibrator" for v in VARIANTS if v not in DEFAULT_VARIANTS}
-    saved = ["calibrator"] + [k for k in methods if k == f"head ({SHIPPED}) + calibrator" or k in baselines
-                              or (k.startswith(f"head ({SHIPPED},") and k.endswith("refitted here"))]
+    kept = [SHIPPED] + [v for v in VARIANTS if v not in DEFAULT_VARIANTS]  # the shipped head and the baselines
+    saved = ["calibrator"] + [k for k in methods if any(k == f"head ({v}) + calibrator"
+                                                        or (k.startswith(f"head ({v},") and k.endswith("refitted here"))
+                                                        for v in kept)]
     if not args.no_predictions:
         np.savez(out_dir / "predictions.npz", fold=folds, **arrays, **{k.replace(" ", "_"): methods[k][1] for k in saved})
     md = render(results, check, meta, training)
