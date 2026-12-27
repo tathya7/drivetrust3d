@@ -8,7 +8,8 @@ a plug-in uncertainty module that tells a driving stack which pixels, poses and 
 > Status: v0.1, the benchmark, is tagged `v0.1`: two frozen backbones (VGGT-1B and Pi3X) on 170
 > nuScenes scenes and 50 Waymo segments. v0.2, the uncertainty module, is in progress on the `v0.2`
 > branch: a focal-length correction, a per-rig pixel calibrator, a camera pose check, a
-> downstream test, and one entry point that applies them to a clip so far.
+> downstream test, an error head on VGGT's own features, and one entry point that applies them
+> to a clip so far.
 
 ## v0.2 so far: the uncertainty module
 
@@ -135,6 +136,70 @@ nuScenes, close to dropping 20% of pixels by the calibrator (22.6%). For Pi3X, f
 worse only at night. By day they are better than the rest (nuScenes 7.9% against 11.8%, Waymo
 4.5% against 5.9%). A fixed share of least-confident images is the wrong rule for Pi3X.
 
+**6. An error head on VGGT's own features finds the failures that its confidence misses, and
+carries over to Waymo.** A small network (`drivetrust3d/uncertainty/head.py`, 0.7M parameters)
+reads VGGT's last-layer patch tokens at each pixel, with the pixel's confidence, depth and position
+in the image, and predicts quantiles of its depth error. VGGT stays frozen: its tokens are computed
+once per clip and cached (`scripts/cache_tokens.py`, 19 MB per nuScenes clip). The head has no
+camera input, so nothing in it belongs to one rig. The calibrator then turns the head's 90%
+quantile, in place of VGGT's confidence, into intervals per depth band and camera.
+
+`scripts/train_head.py` scores the head as the module would be used: each half of the scenes is
+scored by a module fitted on the other half alone. There the head trains on 3 of every 5 scenes,
+stops when its loss on the 4th stops falling, and its calibrator is fitted on the 5th; no scored
+scene reaches any of them. VGGT, focal-corrected, 170 nuScenes scenes:
+
+| | AUROC | 90% coverage | 90% bound, log space | failed after dropping 20% | after dropping 50% |
+|---|---:|---:|---:|---:|---:|
+| calibrator (the module without a head) | 0.710 | 89.9% | 0.504 | 22.6% | 15.3% |
+| head on the pixel's own inputs, no tokens | 0.769 | 88.5% | 0.473 | 21.7% | 10.3% |
+| head on VGGT's tokens | **0.830** | 89.0% | 0.453 | **18.9%** | **7.2%** |
+| oracle: drop the pixels with the largest true error | | | | 9.8% | 0.0% |
+
+- **Where it holds:** both halves (0.830 and 0.831) and 167 of the 170 scenes. By day AUROC goes
+  from 0.67 to 0.85, at night from 0.71 to 0.79, on CAM_BACK from 0.74 to 0.84, on moving objects
+  from 0.63 to 0.75 (their 90% coverage from 82.7% to 86.0%), and away from LiDAR returns seen
+  past a nearer object's edge (see "What was checked" below) from 0.72 to 0.83.
+- **Intervals:** the mean 90% bound in log space is 10.1% smaller, at 89.0% coverage. The head
+  narrows easy pixels' intervals and widens hard ones', so the mean interval factor barely moves
+  (×1.70 against ×1.72).
+- **Not fixed:** beyond 40 m, 90% intervals still hold 69% of LiDAR depths (67%).
+- **What the tokens add:** about half the gain needs no tokens (a continuous score and the
+  pixel's position in the image). Giving the head the camera as an input adds nothing (0.829).
+
+**Across rigs:** applied to Waymo with nothing refitted, the two nuScenes heads still rank pixels
+(AUROC 0.837 and 0.844), but their intervals hold 95–96% instead of 90% (calibration error
+0.15–0.20), as the calibrator's did in point 2. With the calibrator refitted on Waymo (fitted on
+half its segments, scored on the other, both ways) they reach 0.840 and 0.842 against 0.818 for
+Waymo's own calibrator, at 89.1–89.4% coverage and calibration error 0.005, though no narrower.
+Dropping half the pixels leaves 1.8–1.9% failed against 2.8%. That beats a head trained on
+Waymo's own segments (0.832; 15 training segments per half). The head without tokens does not
+carry over (0.788, below Waymo's calibrator). So the module has one head per backbone and one
+calibrator per rig. On Waymo the gain is small: VGGT's confidence already ranks well there (0.81).
+
+**More data:** trained on 1/8, 1/4 and 1/2 of their training scenes (two disjoint subsets each),
+the nuScenes heads reach AUROC 0.807, 0.811, 0.821 and, with all 51 scenes, 0.830: about +0.01
+per doubling. Most of the gain over the calibrator is there with 7 scenes.
+
+**The module ships** one head trained on 102 of the 170 scenes, stopped on 17, with its calibrator
+fitted on the other 51 (`train_head.py --ship`; `outputs/models/vggt_nuscenes_head.json`, 2.8 MB
+with the head). On the 17 stopping scenes, which no calibrator saw, it reaches AUROC 0.852 against
+0.824 for the half-trained heads on the same pixels and 0.704 for the calibrator, at 88.7%
+coverage (87.3%; calibrator 89.0%). That is slightly optimistic, since the head chose its epoch on
+these scenes. On Waymo it does no better than the half-trained heads (0.835 with the calibrator
+refitted, against 0.840 and 0.842): with one training run each, more nuScenes helps on nuScenes
+but not on a new rig. The Waymo
+module (`vggt_waymo_head.json`) is the same head with a calibrator fitted on all 50 segments.
+`check_module.py --head-run` loads the saved module and applies it clip by clip: 99.9998% of the
+stopping scenes' LiDAR pixels get the evaluation's 90% bound, and coverage, width and AUROC match.
+With a head, the module also needs the backbone's tokens:
+
+```python
+output, tokens = backbone.predict_with_tokens(clip.images)
+module = TrustModule.load("outputs/models/vggt_nuscenes_head.json")
+trust = module.apply(output, K, channels, scale, cam_to_rig=extrinsics, steps=steps, tokens=tokens)
+```
+
 ### Limitations of v0.2 so far
 
 - The calibrator needs LiDAR from each rig to be fitted; across rigs it does not hold.
@@ -147,6 +212,11 @@ worse only at night. By day they are better than the rest (nuScenes 7.9% against
 - Intervals are fitted on LiDAR pixels between 1 and 80 m. Sky and farther surfaces get intervals
   that nothing has checked.
 - The flag thresholds (10% least confident, 30° off the rig) were set by hand, not tuned.
+- The error head is trained for VGGT only; Pi3X exposes no tokens here yet. Each head is one
+  training run: the spread between runs is known only from the learning curve's disjoint subsets
+  (0.002–0.005 AUROC).
+- The head transfers to Waymo, one other rig with one lens shared by its cameras. Whether a head
+  trained on several rigs carries over better is untested.
 
 ## v0.1 findings
 
@@ -421,7 +491,37 @@ python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainv
 python scripts/check_module.py --config configs/experiments/vggt_waymo_val.yaml
 ```
 
-Replace `vggt` with `pi3x` for the other backbone. Pi3X given the true intrinsics runs the
+The error head needs VGGT's tokens for every cached clip (about 5 s per clip on an M-series Mac;
+24 GB for the 170 nuScenes scenes, 7 GB for Waymo). The training script reads them from disk a few
+clips at a time: the halves' evaluation of three heads takes about 21 minutes at 9.4 GB of memory,
+the shipped head 14 minutes.
+
+```bash
+python scripts/cache_tokens.py --config configs/experiments/vggt_nuscenes_trainval01.yaml
+python scripts/cache_tokens.py --config configs/experiments/vggt_nuscenes_trainval10.yaml
+python scripts/cache_tokens.py --config configs/experiments/vggt_waymo_val.yaml
+python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --out outputs/head/vggt_nuscenes
+python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --out outputs/head/vggt_waymo
+python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes --out outputs/head/vggt_nuscenes_to_waymo
+python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --head-run outputs/head/vggt_nuscenes
+```
+
+The learning curve trains on one of k disjoint subsets of each half's training scenes (shares 0.5,
+0.25 and 0.125; subsets 0 and 1):
+
+```bash
+python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --variants tokens "pixels only" --train-share 0.5 --train-subset 0 --no-predictions --out outputs/head/learning_curve/share0.5_subset0
+```
+
+The shipped modules, and the check of the saved nuScenes module:
+
+```bash
+python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --ship --module outputs/models/vggt_nuscenes_head.json --out outputs/head/vggt_nuscenes_ship
+python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes_ship --module outputs/models/vggt_waymo_head.json --out outputs/head/vggt_nuscenes_ship_to_waymo
+python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --head-run outputs/head/vggt_nuscenes_ship
+```
+
+Replace `vggt` with `pi3x` for the other backbone (all but the error head). Pi3X given the true intrinsics runs the
 backbone again, on all clips of 20 day and 20 night scenes, with its own configs and cache
 (`cache/known_k`):
 
@@ -588,10 +688,10 @@ drivetrust3d/
   data/         dataset loaders (nuScenes, Waymo v2) and the clip sampler
   gt/           LiDAR projection (with Waymo's rolling shutter), multi-sweep densification, motion labels
   backbones/    thin frozen wrappers: VGGT, π3 and Pi3X
-  cache/        backbone outputs, written once per clip
+  cache/        backbone outputs and VGGT's patch tokens, written once per clip
   eval/         alignment, depth and uncertainty metrics, pixel and view selection, slicing, plot style
   uncertainty/  the module: one entry point (TrustModule), focal-length correction, per-rig calibrator,
-                rig check, interval methods
+                error head on backbone tokens, rig check, interval methods
   baselines/    empty for now: other uncertainty methods to compare against
   corrupt/      empty for now: stress tests (outlier view, dropped camera, noise, blur)
 scripts/        command-line entry points
