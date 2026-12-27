@@ -8,8 +8,8 @@ a plug-in uncertainty module that tells a driving stack which pixels, poses and 
 > Status: v0.1, the benchmark, is tagged `v0.1`: two frozen backbones (VGGT-1B and Pi3X) on 170
 > nuScenes scenes and 50 Waymo segments. v0.2, the uncertainty module, is in progress on the `v0.2`
 > branch: a focal-length correction, a per-rig pixel calibrator, a camera pose check, a
-> downstream test, an error head on VGGT's own features, and one entry point that applies them
-> to a clip so far.
+> downstream test, an error head on VGGT's own features, one entry point that applies them to a
+> clip, and a comparison with three published uncertainty methods so far.
 
 ## v0.2 so far: the uncertainty module
 
@@ -200,6 +200,67 @@ module = TrustModule.load("outputs/models/vggt_nuscenes_head.json")
 trust = module.apply(output, K, channels, scale, cam_to_rig=extrinsics, steps=steps, tokens=tokens)
 ```
 
+**7. Against three published uncertainty methods, the head ranks failures best on every slice,
+but only just ahead of Trust3R's evidential head on the same features.** Each method was adapted
+to depth on VGGT (`drivetrust3d/baselines/`; Trust3R in `drivetrust3d/uncertainty/head.py`):
+
+- **Trust3R** ([arXiv 2605.19539](https://arxiv.org/abs/2605.19539)) trains an evidential head. Here
+  it is the error head's network with Trust3R's output (a Normal-Inverse-Gamma prior), its loss and
+  evidence weight, and its default score (the epistemic variance), through the same calibrator.
+  Trust3R's head also corrects the depth. The benchmark scores VGGT's own depth, so that part is
+  left out. It trains with this repository's protocol, not the paper's optimiser settings.
+- **ReVar3R** ([arXiv 2610.07883](https://arxiv.org/abs/2610.07883)) reruns the model on perturbed
+  inputs. Here VGGT runs 4 more times with a different first view and 4 more with photometric
+  jitter, and each pixel gets the spread of its depth across the runs. ReVar3R-EQ fuses both
+  spreads with VGGT's confidence. It costs 8 extra passes per clip (38 s on an M-series Mac), so it
+  ran on every fifth scene: 34 nuScenes scenes (half at night) and 10 Waymo segments.
+- **RobustVGGT** ([arXiv 2512.04012](https://arxiv.org/abs/2512.04012)) rejects views whose
+  last-layer features differ from the first view's. It scores images, not pixels. Its attention
+  score needs another VGGT pass with hooks and is left out; the feature score follows its code.
+
+Every method is scored on scenes it was not fitted on, as in point 6
+(`scripts/compare_baselines.py`). VGGT, focal-corrected, nuScenes:
+
+| | AUROC | moving objects | night | rain | 40–80 m | failed after dropping 50% |
+|---|---:|---:|---:|---:|---:|---:|
+| VGGT's confidence | 0.657 | 0.624 | 0.672 | 0.664 | 0.649 | 17.5% |
+| calibrator | 0.709 | 0.630 | 0.708 | 0.705 | 0.673 | 15.3% |
+| Trust3R + calibrator | 0.824 | 0.744 | 0.782 | 0.793 | 0.772 | 7.5% |
+| error head + calibrator | **0.830** | **0.748** | **0.790** | **0.803** | **0.784** | **7.2%** |
+| *on ReVar3R's 34 scenes:* | | | | | | |
+| calibrator | 0.709 | 0.633 | 0.710 | 0.682 | 0.665 | 15.1% |
+| ReVar3R, view-order spread | 0.677 | 0.722 | 0.633 | 0.607 | 0.605 | 17.2% |
+| ReVar3R, photometric spread | 0.726 | 0.732 | 0.701 | 0.684 | 0.591 | 14.2% |
+| ReVar3R-EQ | 0.688 | 0.699 | 0.681 | 0.670 | 0.583 | 16.7% |
+| Trust3R + calibrator | 0.824 | 0.749 | 0.770 | 0.771 | 0.783 | 7.2% |
+| error head + calibrator | **0.832** | **0.763** | **0.782** | **0.779** | **0.788** | **7.1%** |
+
+- **Trust3R:** the gap is small but holds across scenes. Resampling whole scenes
+  (`scripts/compare_paired.py`), the head leads by 0.006 overall (95% interval 0.004 to 0.009;
+  ahead on 106 of 170 scenes), and also at night, in rain (12 of 16 scenes) and at 40–80 m. On
+  moving objects the interval includes zero (−0.009 to +0.017), and Trust3R is ahead on more scenes
+  (79 of 142). On Waymo, with the calibrator refitted, both nuScenes heads lead their Trust3R
+  counterparts (0.840 and 0.842 against 0.833 and 0.836; ahead on 35 and 36 of 50 segments), and
+  on moving objects one leads and one trails. Each method is one training run, which the
+  intervals do not cover. The gain over the calibrator comes from reading VGGT's tokens at each
+  pixel and calibrating per rig; which of the two losses trains the head matters little.
+- **Calibration** is the calibrator's for both: their 90% intervals hold 89.0% and 88.7% of LiDAR
+  depths, with calibration error 0.008 and 0.010.
+- **ReVar3R:** its photometric spread ranks failures better than VGGT's confidence and the
+  calibrator, most of all on moving objects (0.73 against 0.63–0.65), but 0.1 below the head at 8
+  times the compute. Fusing (EQ) does worse than the photometric spread alone, since it averages
+  in two weaker scores. On Waymo's 10 segments, where VGGT's confidence already ranks well, the
+  photometric spread falls below it (0.837 against 0.845; the head 0.870 and 0.875).
+- **RobustVGGT:** as a filter for depth it does not help. Dropping the 20% of images it trusts
+  least leaves 26.2% of LiDAR pixels failed, against 23.4% by VGGT's mean confidence and 22.6% by
+  the head's mean bound (27.8% keeping all). At its threshold it rejects 44% of nuScenes images,
+  and their pixels fail about as often as the kept ones' (28.7% against 27.0%): a rig's cameras
+  see different things, which it reads as unrelated views. It does find the images VGGT turns more
+  than 30° off the rig (point 4). At night on nuScenes it ranks them with AUROC 0.87, against 0.71
+  for VGGT's confidence (Waymo, night: 0.94 against 0.91). The module's rig check finds those
+  images exactly when the rig's extrinsics are known; without them, this score would be the better
+  flag.
+
 ### Limitations of v0.2 so far
 
 - The calibrator needs LiDAR from each rig to be fitted; across rigs it does not hold.
@@ -217,6 +278,8 @@ trust = module.apply(output, K, channels, scale, cam_to_rig=extrinsics, steps=st
   (0.002–0.005 AUROC).
 - The head transfers to Waymo, one other rig with one lens shared by its cameras. Whether a head
   trained on several rigs carries over better is untested.
+- The baselines are adaptations: Trust3R without its depth correction and with this repository's
+  training protocol, ReVar3R on a fifth of the scenes, and RobustVGGT without its attention score.
 
 ## v0.1 findings
 
@@ -521,7 +584,25 @@ python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --
 python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --head-run outputs/head/vggt_nuscenes_ship
 ```
 
-Replace `vggt` with `pi3x` for the other backbone (all but the error head). Pi3X given the true intrinsics runs the
+The baselines. Trust3R trains like the error head (about 17 minutes); ReVar3R reruns VGGT 8
+times per clip (about 3.5 hours for its 44 scenes); RobustVGGT reads the cached tokens:
+
+```bash
+python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --variants "evidential (Trust3R)" --out outputs/head/trust3r_nuscenes
+python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/trust3r_nuscenes --out outputs/head/trust3r_nuscenes_to_waymo
+python scripts/revar3r.py --config configs/experiments/vggt_nuscenes_trainval01.yaml --every 5
+python scripts/revar3r.py --config configs/experiments/vggt_nuscenes_trainval10.yaml --every 5
+python scripts/revar3r.py --config configs/experiments/vggt_waymo_val.yaml --every 5
+python scripts/robustvggt.py --config configs/experiments/vggt_nuscenes_trainval01.yaml
+python scripts/robustvggt.py --config configs/experiments/vggt_nuscenes_trainval10.yaml
+python scripts/robustvggt.py --config configs/experiments/vggt_waymo_val.yaml
+python scripts/compare_baselines.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --predictions outputs/head/vggt_nuscenes/predictions.npz outputs/head/trust3r_nuscenes/predictions.npz --out outputs/baselines/vggt_nuscenes
+python scripts/compare_baselines.py --config configs/experiments/vggt_waymo_val.yaml --predictions outputs/head/vggt_nuscenes_to_waymo/predictions.npz outputs/head/vggt_nuscenes_ship_to_waymo/predictions.npz outputs/head/trust3r_nuscenes_to_waymo/predictions.npz --out outputs/baselines/vggt_waymo
+python scripts/compare_paired.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --pair outputs/head/vggt_nuscenes/predictions.npz "head (tokens) + calibrator" outputs/head/trust3r_nuscenes/predictions.npz "head (evidential (Trust3R)) + calibrator" --out outputs/baselines/vggt_nuscenes
+python scripts/compare_paired.py --config configs/experiments/vggt_waymo_val.yaml --pair outputs/head/vggt_nuscenes_to_waymo/predictions.npz "head (tokens, nuScenes half 0) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 0) + calibrator refitted here" --pair outputs/head/vggt_nuscenes_to_waymo/predictions.npz "head (tokens, nuScenes half 1) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 1) + calibrator refitted here" --out outputs/baselines/vggt_waymo
+```
+
+Replace `vggt` with `pi3x` for the other backbone (all but the error head and the baselines). Pi3X given the true intrinsics runs the
 backbone again, on all clips of 20 day and 20 night scenes, with its own configs and cache
 (`cache/known_k`):
 
@@ -692,7 +773,8 @@ drivetrust3d/
   eval/         alignment, depth and uncertainty metrics, pixel and view selection, slicing, plot style
   uncertainty/  the module: one entry point (TrustModule), focal-length correction, per-rig calibrator,
                 error head on backbone tokens, rig check, interval methods
-  baselines/    empty for now: other uncertainty methods to compare against
+  baselines/    published methods to compare against: ReVar3R's perturbation spread, RobustVGGT's
+                feature score (Trust3R's evidential output is an option of the error head)
   corrupt/      empty for now: stress tests (outlier view, dropped camera, noise, blur)
 scripts/        command-line entry points
 docs/figures/   figures shown in this README

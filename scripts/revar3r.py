@@ -2,9 +2,10 @@
 each LiDAR pixel's spread of aligned log depth.
 
     python scripts/revar3r.py --config configs/experiments/vggt_nuscenes_trainval01.yaml --scenes scene-0001 scene-0005
-    python scripts/revar3r.py --config configs/experiments/vggt_waymo_val.yaml
+    python scripts/revar3r.py --config configs/experiments/vggt_waymo_val.yaml --every 5
 
-For every cached clip of the given scenes (default: all), the cached output is the unperturbed
+For every cached clip of the given scenes (default: all; --every k: every k-th scene of the
+benchmark sorted by night and name, the subset the comparison uses), the cached output is the unperturbed
 run 0; VGGT then runs 4 more times with the views in a random order (each with a different view
 first: VGGT's output depends on the order only through its first view) and 4 more with photometric
 jitter (the paper's two families, N = 5 runs each). Each run's depth is aligned to run 0 by one
@@ -56,6 +57,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=Path, required=True, help="a VGGT experiment YAML whose clips are cached and benchmarked")
     p.add_argument("--scenes", nargs="+", help="default: every scene in the clip cache")
+    p.add_argument("--every", type=int, help="every k-th scene of the benchmark, sorted by night and name")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default="auto")
     args = p.parse_args()
@@ -68,7 +70,12 @@ def main() -> None:
     (bench_dir,), _, _ = benchmark_runs(REPO_ROOT, [args.config])
     bench_dir = Path(bench_dir)
     out_dir = OUT_ROOT / bench_dir.name
-    scenes = args.scenes or sorted(d.name for d in clips_dir.iterdir() if d.is_dir())
+    if args.every:
+        with open(bench_dir / "frames.csv") as f:
+            night = {r["scene"]: r["night"] == "True" for r in csv.DictReader(f)}
+        scenes = sorted(night, key=lambda s: (night[s], s))[::args.every]
+    else:
+        scenes = args.scenes or sorted(d.name for d in clips_dir.iterdir() if d.is_dir())
     jobs = [c for s in scenes for c in sorted((clips_dir / s).glob("*.npz"))
             if not (out_dir / s / c.name).exists()]
     print(f"{len(jobs)} clips to do in {len(scenes)} scenes -> {out_dir}", flush=True)
