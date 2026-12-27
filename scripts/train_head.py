@@ -4,6 +4,8 @@
     python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --out outputs/head/vggt_waymo
     python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes --out outputs/head/vggt_nuscenes_to_waymo
     python scripts/train_head.py --config ... --variants tokens "pixels only" --train-share 0.5 --train-subset 1 --out ...
+    python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --ship --module outputs/models/vggt_nuscenes_head.json --out outputs/head/vggt_nuscenes_ship
+    python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes_ship --module outputs/models/vggt_waymo_head.json --out outputs/head/vggt_nuscenes_ship_to_waymo
 
 Uses the benchmark's LiDAR pixels of every clip whose tokens scripts/cache_tokens.py has cached
 (or of --scenes only), with the focal-corrected depth and one LiDAR scale per clip
@@ -28,6 +30,15 @@ scored do not change.
 With --heads-from nothing trains: the camera-free heads an earlier run saved (on another rig) are
 applied to these clips raw, through their own rig's calibrator (nothing refitted), and through a
 calibrator refitted here on the other half (the head transfers, the calibrator is per rig).
+With --module too (and one head), the module for this rig is saved: that head, and a calibrator
+fitted on every pixel here (the head never saw this rig).
+
+With --ship, one head (tokens, no camera) is trained for a module to ship: every scene, sorted
+by night and name, is dealt in turn to SHIP_ROLES (6 of 10 train, 1 stops, 3 calibrate), and the
+module (TrustModule: the head, the calibrator fitted on the calibration scenes, the view
+confidence of every image) is saved to --module. The report scores the validation scenes, which
+no calibrator saw; the head chose its epoch on them, so its ranking there is slightly optimistic.
+The halves' evaluation above is the unbiased one.
 
 Tokens are read from disk a few clips at a time, so the token cache need not fit in memory (all of
 nuScenes: ~26 GB). Two heads on all 170 nuScenes scenes (30.5M pixels) took 33 min on an M-series
@@ -58,19 +69,33 @@ from drivetrust3d.cache.token_cache import load_tokens, tokens_root  # noqa: E40
 from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     FOCAL_CORRECTED,
     BenchmarkPixels,
+    backbone_key,
+    backbone_label,
     benchmark_runs,
     edge_pixels,
     load_benchmark_pixels,
     slice_panels,
+    view_scores,
 )
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, LEVELS, auroc, interval_ece  # noqa: E402
 from drivetrust3d.uncertainty.calibrator import PixelCalibrator  # noqa: E402
 from drivetrust3d.uncertainty.head import ErrorHead, bilinear_corners, load_head, pinball_loss, save_head  # noqa: E402
-from drivetrust3d.uncertainty.intervals import I90, Calibrator, Features, cross_fitted, first_covering, frame_folds  # noqa: E402
+from drivetrust3d.uncertainty.intervals import (  # noqa: E402
+    I90,
+    Calibrator,
+    Features,
+    cross_fitted,
+    first_covering,
+    fit_method,
+    frame_folds,
+)
+from drivetrust3d.uncertainty.module import TrustModule  # noqa: E402
 
 VARIANTS = {"tokens": (True, False), "tokens + camera": (True, True), "pixels only": (False, False)}  # (tokens, camera)
 SHIPPED, CONTROL = "tokens", "pixels only"
 ROLES = ("validation", "train", "calibration", "train", "train")  # dealt in turn to the fitting half's scenes
+SHIP_ROLES = ("validation", "train", "calibration", "train", "train",
+              "calibration", "train", "train", "calibration", "train")  # --ship: dealt in turn to every scene
 EDGE_HALF = 4  # a LiDAR return >= 20% nearer within 4 px (a 9 x 9 window) marks a pixel near an edge
 DROPS = (0.2, 0.5)  # shares of the least trusted pixels dropped in the filtering check
 
@@ -240,19 +265,19 @@ def train(data, store, n_cameras, train_frames, val_frames, use_tokens, args, de
 
 
 def deal_roles(px: BenchmarkPixels, frame_fold: np.ndarray, half: int, train_share: float = 1.0,
-               train_subset: int = 0):
+               train_subset: int = 0, roles=ROLES):
     """{role: frame indices} for the half's scenes, sorted by (night, name) and dealt in turn to
-    ROLES; and {role: scene names}. With train_share 1/k, the training scenes, in the same order,
+    roles; and {role: scene names}. With train_share 1/k, the training scenes, in the same order,
     are dealt in turn to k subsets: subset train_subset trains, the others are "unused"."""
     scenes = sorted({(f["night"], f["scene"]) for f, h in zip(px.frames, frame_fold) if h == half})
-    role_of = {scene: ROLES[i % len(ROLES)] for i, (_, scene) in enumerate(scenes)}
+    role_of = {scene: roles[i % len(roles)] for i, (_, scene) in enumerate(scenes)}
     k = int(round(1 / train_share))
     if not np.isclose(k * train_share, 1.0) or not 0 <= train_subset < k:
         raise ValueError(f"train share {train_share} must be 1/k with 0 <= train subset < k")
     for j, scene in enumerate([s for _, s in scenes if role_of[s] == "train"]):
         if j % k != train_subset:
             role_of[scene] = "unused"
-    kinds = tuple(dict.fromkeys(ROLES)) + ("unused",)
+    kinds = tuple(dict.fromkeys(roles)) + ("unused",)
     frames = {r: [] for r in kinds}
     for i, f in enumerate(px.frames):
         if frame_fold[i] == half:
@@ -312,9 +337,16 @@ def checks(scores: dict, reference: str, err, failed, folds, scene) -> dict:
 
 
 def head_meta(variant, half, roles, best_epoch, camera_names, data_label, store, device) -> dict:
+    """half: the half of the scenes the head was fitted on, or None for every scene (--ship)."""
     return {"variant": variant, "trained_on_half": half, "data": data_label, "scenes": roles,
             "best_epoch": best_epoch, "camera_names": camera_names, "token_layers": [23], "patch": store.patch,
             "token_grid": list(store.grid), "device": device, "git": git_state(REPO_ROOT)}
+
+
+def module_meta(configs, data_label, scenes: int, calibration: str, head: str) -> dict:
+    return {"backbone": backbone_label(REPO_ROOT, configs), "data": data_label,
+            "benchmarks": [Path(c).stem for c in configs], "alignment": FOCAL_CORRECTED, "scenes": scenes,
+            "calibration": calibration, "head": head, "git": git_state(REPO_ROOT)}
 
 
 def main() -> None:
@@ -334,8 +366,14 @@ def main() -> None:
     p.add_argument("--train-share", type=float, default=1.0, help="1/k: train on one of k subsets of the training scenes")
     p.add_argument("--train-subset", type=int, default=0, help="which of the k subsets")
     p.add_argument("--no-predictions", action="store_true", help="skip predictions.npz (~9 bytes per pixel)")
+    p.add_argument("--ship", action="store_true", help="train one head on every scene for a module to ship (needs --module)")
+    p.add_argument("--module", type=Path, help="with --ship or --heads-from: save the module (TrustModule JSON) here")
     p.add_argument("--device", default="auto")
     args = p.parse_args()
+    if args.ship and (args.heads_from or not args.module or args.train_share != 1.0):
+        p.error("--ship needs --module, and goes without --heads-from and --train-share")
+    if args.module and not (args.ship or args.heads_from):
+        p.error("--module goes with --ship or --heads-from")
     device = pick_device(args.device)
     out_dir = resolve(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -369,18 +407,21 @@ def main() -> None:
     folds = frame_fold[px.frame_id]
     rows = np.arange(n)
     methods, training = {}, {}  # methods: name -> (first covering level, 90% bound, ranking score)
-    for name in ("constant", "backbone", "calibrator"):
+    for name in () if args.ship else ("constant", "backbone", "calibrator"):
         first, bound = cross_fitted(name, x, folds)
         methods[name] = (first, bound, -x.conf if name == "backbone" else bound)
+    arrays = {}  # extra arrays for predictions.npz
 
     if args.heads_from:
         src = resolve(args.heads_from)
+        applied = []
         for path in sorted((src / "heads").glob("*.pt")):
             model, hmeta = load_head(path, device)
             if model.n_cameras:
                 print(f"{path.name}: has a camera input, so it applies to its own rig only; skipped", flush=True)
                 continue
-            label = f"{hmeta['variant']}, {hmeta['data'].split()[0]} half {hmeta['trained_on_half']}"
+            half = hmeta["trained_on_half"]
+            label = f"{hmeta['variant']}, {hmeta['data'].split()[0]} " + ("all" if half is None else f"half {half}")
             print(f"Applying {path.name}: head ({label})", flush=True)
             idx, q = predict(model, data, store, np.arange(len(px.frames)), device)
             assert np.array_equal(idx, rows)
@@ -392,8 +433,65 @@ def main() -> None:
             methods[f"head ({label}) + its own calibrator"] = (first, bound, bound)
             first, bound = cross_fitted("calibrator", xs, folds)
             methods[f"head ({label}) + calibrator refitted here"] = (first, bound, bound)
+            applied.append((model, hmeta, label, q[:, I90].copy() if args.module else None))
             del q, xs
         meta_extra = {"heads_from": str(src)}
+        if args.module:
+            if len(applied) != 1:
+                sys.exit(f"--module needs one camera-free head in {src / 'heads'}, not {len(applied)}")
+            model, hmeta, label, q90 = applied[0]
+            xs = with_score(x, np.ones(n, dtype=bool), q90)
+            module = TrustModule.fit(backbone_key(REPO_ROOT, args.config), xs.conf, xs.depth, xs.err, xs.camera,
+                                     xs.camera_names, view_scores(bench_dirs, px.frames)[1],
+                                     module_meta(args.config, data_label, len(scenes), "every scene here",
+                                                 f"{label} ({src})"), model, hmeta)
+            module.save(resolve(args.module))
+            meta_extra["module"] = str(args.module)
+            print(f"Wrote {args.module}: the head {label} and a calibrator fitted on all {n:,} pixels here", flush=True)
+            del xs, q90
+    elif args.ship:
+        roles, role_scenes = deal_roles(px, np.zeros(len(px.frames), dtype=np.int64), 0, roles=SHIP_ROLES)
+        counts = {r: len(role_scenes[r]) for r in ("train", "validation", "calibration")}
+        print(f"{SHIPPED}: train on {counts['train']} scenes ({len(roles['train'])} images), stop on "
+              f"{counts['validation']}, calibrate on {counts['calibration']}", flush=True)
+        model, history, best_epoch = train(data, store, 0, roles["train"], roles["validation"], True, args, device)
+        hmeta = head_meta(SHIPPED, None, role_scenes, best_epoch, [], data_label, store, device)
+        ci, cq = predict(model, data, store, roles["calibration"], device)
+        xc = with_score(x, mask_of(ci, n), cq[:, I90])
+        module = TrustModule.fit(backbone_key(REPO_ROOT, args.config), xc.conf, xc.depth, xc.err, xc.camera,
+                                 xc.camera_names, view_scores(bench_dirs, px.frames)[1],
+                                 module_meta(args.config, data_label, counts["calibration"],
+                                             f"the {counts['calibration']} calibration scenes",
+                                             f"{SHIPPED}, trained on {counts['train']} scenes"), model, hmeta)
+        module.save(resolve(args.module))
+        save_head(out_dir / "heads" / "tokens_trained_on_all.pt", model, hmeta)
+        module.calibrator.to_json(out_dir / "heads" / "tokens_trained_on_all_calibrator.json")
+        print(f"Wrote {args.module}", flush=True)
+        training[f"{SHIPPED}, all scenes"] = {"best_epoch": best_epoch, "history": history, "scenes": role_scenes}
+        del cq, xc
+
+        # Score the validation scenes: the module's calibrator never saw them; the baselines are fitted on the rest.
+        vi, vq = predict(model, data, store, roles["validation"], device)
+        held = mask_of(vi, n)
+        xv, rest = x.subset(held), x.subset(~held)
+        for name in ("constant", "backbone", "calibrator"):
+            fitted = fit_method(name, rest)
+            first, bound = first_covering(fitted.table(), fitted.index(xv), xv.err)
+            methods[name] = (first, bound, -xv.conf if name == "backbone" else bound)
+        first, bound = first_covering(vq, np.arange(len(vi)), xv.err)
+        methods[f"head ({SHIPPED})"] = (first, bound, bound)
+        xs = with_score(x, held, vq[:, I90])
+        cal = module.calibrator
+        first, bound = first_covering(cal.table(), cal.index(xs.conf, xs.depth, xs.camera, xs.camera_names), xs.err)
+        methods[f"head ({SHIPPED}) + calibrator"] = (first, bound, bound)
+        px, m = keep_frames(px, mask_of(roles["validation"], len(px.frames)))
+        assert np.array_equal(m, held)
+        x, edge, n = xv, edge[m], int(m.sum())
+        frame_fold = frame_folds(px)
+        folds = frame_fold[px.frame_id]
+        arrays = {"pixel": np.flatnonzero(held)}
+        meta_extra = {"ship": {**counts, "total": len(scenes), "module": str(args.module)}}
+        del model, vq, xs, rest, m
     else:
         for name in args.variants:
             use_tokens, use_camera = VARIANTS[name]
@@ -439,7 +537,7 @@ def main() -> None:
     scene_code = np.unique([f["scene"] for f in px.frames], return_inverse=True)[1][px.frame_id]
     check = checks(ranked, "calibrator", x.err, failed, folds, scene_code)
 
-    meta = {"data": data_label, "scenes": len(scenes), "images": len(px.frames), "pixels": n,
+    meta = {"data": data_label, "scenes": len({f["scene"] for f in px.frames}), "images": len(px.frames), "pixels": n,
             "alignment": FOCAL_CORRECTED, "token_grid": list(store.grid), "edge_share": float(edge.mean()),
             "args": {k: str(v) for k, v in vars(args).items()}, "device": device, "git": git_state(REPO_ROOT),
             **meta_extra}
@@ -448,7 +546,7 @@ def main() -> None:
     saved = ["calibrator"] + [k for k in methods if k == f"head ({SHIPPED}) + calibrator"
                               or (k.startswith(f"head ({SHIPPED},") and k.endswith("refitted here"))]
     if not args.no_predictions:
-        np.savez(out_dir / "predictions.npz", fold=folds, **{k.replace(" ", "_"): methods[k][1] for k in saved})
+        np.savez(out_dir / "predictions.npz", fold=folds, **arrays, **{k.replace(" ", "_"): methods[k][1] for k in saved})
     md = render(results, check, meta, training)
     (out_dir / "report.md").write_text(md)
     print("\n" + md)
@@ -468,7 +566,15 @@ def render(results, check, meta, training) -> str:
     a = results["all"]
     cal = "calibrator"
     transfer = "heads_from" in meta
-    if transfer:
+    ship = meta.get("ship")
+    if ship:
+        intro = (f"The head a module ships ({ship['module']}): trained on {ship['train']} of the {ship['total']} scenes, "
+                 f"stopped on {ship['validation']}, its calibrator fitted on {ship['calibration']}. Scored here on the "
+                 f"{ship['validation']} stopping scenes ({meta['images']} images, {meta['pixels']:,} LiDAR pixels), which "
+                 "no calibrator saw; the head chose its epoch on them, so its ranking here is slightly optimistic (the "
+                 "halves' evaluation is the unbiased one). The baselines, the calibrator alone included, are fitted on "
+                 "every other scene. Halves in the checks: these scenes split in two.")
+    elif transfer:
         intro = (f"Heads trained on another rig ({meta['heads_from']}) applied to {meta['scenes']} scenes, "
                  f"{meta['images']} images, {meta['pixels']:,} LiDAR pixels; focal-corrected depth with one LiDAR "
                  "scale per clip. Raw: the head's own quantiles. Its own calibrator: the one fitted with it on its "
