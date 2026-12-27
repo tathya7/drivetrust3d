@@ -2,6 +2,7 @@
 
     python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml
     python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --head-run outputs/head/vggt_nuscenes
+    python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --head-run outputs/head/vggt_nuscenes_ship
 
 For each half of the scenes, the module is fitted on the other half (as fit_module.py fits it) and
 applied to every cached clip of this half with TrustModule.apply: the clip's backbone output, the
@@ -15,7 +16,9 @@ the benchmark (a pooled folder for several configs).
 With --head-run (a scripts/train_head.py output folder), each half's module is the camera-free
 token head trained on the other half with the calibrator fitted with it, applied with the clip's
 cached tokens; its 90% bound must equal train_head.py's "head (tokens) + calibrator", and
-module_check.md goes to that folder.
+module_check.md goes to that folder. A --ship run instead names one saved module file: it is
+loaded as a driving stack would load it and applied to the scenes that run scored (its stopping
+scenes), and only those are checked.
 """
 
 from __future__ import annotations
@@ -76,7 +79,18 @@ def main() -> None:
     ref_rot, ref_conf = view_scores(bench_dirs, px.frames)
     ref_factor = focal_factors(px.frames)
     modules = []
-    if run:
+    scored = np.ones(len(px.frame_id), dtype=bool)  # the pixels checked
+    ship = json.loads((run / "results.json").read_text())["meta"].get("ship") if run else None
+    if ship:
+        print(f"Evaluation path: {HEAD} from {run}", flush=True)
+        saved = np.load(run / "predictions.npz")
+        scored[:] = False
+        scored[saved["pixel"]] = True
+        ref_bound = np.full(len(scored), np.nan, dtype=np.float32)
+        ref_bound[saved["pixel"]] = saved[HEAD.replace(" ", "_")]
+        print(f"Module: {ship['module']}, loaded from disk", flush=True)
+        modules = [TrustModule.load(resolve(ship["module"]))] * 2
+    elif run:
         print(f"Evaluation path: {HEAD} from {run}", flush=True)
         saved = np.load(run / "predictions.npz")
         if not np.array_equal(saved["fold"], folds):
@@ -105,6 +119,8 @@ def main() -> None:
     clip_frames = {}
     for i, f in enumerate(px.frames):
         clip_frames.setdefault(f["clip_id"], []).append(i)
+    scored_frames = np.zeros(n_frames, dtype=bool)
+    scored_frames[px.frame_id[scored]] = True
 
     got_bound = np.full(len(gt), np.nan, dtype=np.float32)
     got_depth = np.full(len(gt), np.nan, dtype=np.float32)
@@ -118,6 +134,8 @@ def main() -> None:
         for path in sorted((resolve(exp["cache_root"]) / exp["backbone"]["name"] / ds["name"]).glob("*/*.npz")):
             output, meta = load_clip(path)
             g = np.array(clip_frames[meta["clip_id"]])
+            if not scored_frames[g].any():
+                continue
             if not (np.array_equal(g, np.arange(g[0], g[0] + len(output)))
                     and [px.frames[i]["channel"] for i in g] == list(meta["channels"])):
                 sys.exit(f"{meta['clip_id']}: the cache and frames.csv disagree")
@@ -141,12 +159,15 @@ def main() -> None:
             if done % 200 == 0:
                 print(f"[{done}] {meta['clip_id']}", flush=True)
 
+    how = (f"The module saved by {run} ({ship['module']}) is loaded from disk and applied with TrustModule.apply "
+           "to the cached clips of the scenes that run scored, which none of its calibrators saw."
+           if ship else "The module is fitted on half the scenes and applied to the other half's cached clips with "
+           "TrustModule.apply, then the other way round.")
     lines = [f"# Module check: {title}", "",
-             f"{len({f['scene'] for f in px.frames})} scenes, {n_frames} images, {len(gt):,} LiDAR pixels, "
-             f"{done} clips. The module is fitted on half the scenes and applied to the other half's cached "
-             "clips with TrustModule.apply, then the other way round.", "",
+             f"{len({px.frames[i]['scene'] for i in np.flatnonzero(scored_frames)})} scenes, {scored_frames.sum()} "
+             f"images, {scored.sum():,} LiDAR pixels, {done} clips. {how}", "",
              "## Same numbers as the evaluation", ""]
-    same = got_bound == ref_bound
+    same = (got_bound == ref_bound)[scored]
     reference = f"train_head.py's {HEAD}" if run else "eval_uncertainty.py's cross-fitted calibrator"
     rel_depth = np.abs(got_depth.astype(np.float64) - px.aligned) / px.aligned
     lines += [f"- 90% bound: {same.mean():.4%} of pixels identical to {reference} "
@@ -159,9 +180,9 @@ def main() -> None:
               f"- view confidence: largest difference from poses.csv {np.nanmax(np.abs(got_conf - ref_conf)):.2g} "
               "(rounded to 1e-6)", ""]
 
-    err = x.err
+    err = x.err[scored]
     failed = err >= np.log(DELTA_THRESHOLD)
-    b64 = got_bound.astype(np.float64)
+    b64 = got_bound[scored].astype(np.float64)
     ours = {"coverage90": float(np.mean(err <= b64)), "width90": float(np.exp(b64).mean()),
             "auroc": auroc(b64, failed)}
     if run:
@@ -181,7 +202,9 @@ def main() -> None:
               f"LiDAR pixels off by a factor of {DELTA_THRESHOLD} or more.", "",
               "| images | flagged | low confidence | off the rig | LiDAR pixels in flagged | failed, flagged | "
               "failed, not flagged | failed, all |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
-    for name, m in (("all", np.ones(n_frames, bool)), ("day", ~night), ("night", night)):
+    failed = np.zeros(len(scored), dtype=bool)
+    failed[scored] = x.err[scored] >= np.log(DELTA_THRESHOLD)
+    for name, m in (("all", scored_frames), ("day", ~night & scored_frames), ("night", night & scored_frames)):
         if not m.any():
             continue
         pm = m[px.frame_id]

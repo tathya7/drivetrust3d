@@ -392,6 +392,7 @@ def main() -> None:
                      for f in full.frames])
     px, m = keep_frames(full, keep)
     u, v = u[m].astype(np.int64), v[m].astype(np.int64)
+    benchmark_pixel = np.flatnonzero(m) if args.ship else None  # each kept pixel's index in the benchmark
     del full, m
     x = Features(px)
     n = len(px)
@@ -489,7 +490,7 @@ def main() -> None:
         x, edge, n = xv, edge[m], int(m.sum())
         frame_fold = frame_folds(px)
         folds = frame_fold[px.frame_id]
-        arrays = {"pixel": np.flatnonzero(held)}
+        arrays = {"pixel": benchmark_pixel[held]}  # scripts/check_module.py finds the scored pixels by these
         meta_extra = {"ship": {**counts, "total": len(scenes), "module": str(args.module)}}
         del model, vq, xs, rest, m
     else:
