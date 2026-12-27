@@ -2,7 +2,15 @@ import numpy as np
 import torch
 
 from drivetrust3d.eval.uncertainty import LEVELS
-from drivetrust3d.uncertainty.head import ErrorHead, bilinear_corners, load_head, pinball_loss, save_head
+from drivetrust3d.uncertainty.head import (
+    ErrorHead,
+    bilinear_corners,
+    evidential_quantiles,
+    load_head,
+    nig_loss,
+    pinball_loss,
+    save_head,
+)
 
 P = 14
 
@@ -103,3 +111,52 @@ def test_a_saved_head_gives_the_same_quantiles(tmp_path):
     assert meta["camera_names"] == ["A", "B"] and loaded.n_cameras == 6
     head.eval()
     torch.testing.assert_close(loaded(*inputs()), head(*inputs()))
+
+
+def nig(n, seed=0):
+    rng = np.random.default_rng(seed)
+    return np.stack([rng.uniform(0.2, 5, n), rng.uniform(1.2, 6, n), rng.uniform(0.01, 0.5, n)], 1)
+
+
+def test_the_nig_loss_is_the_predictive_student_t_negative_log_likelihood():
+    """Without the evidence term, Trust3R's NIG loss is -log of the Student-t density (of the signed
+    residual) that its intervals come from."""
+    from scipy import stats
+
+    params = nig(200)
+    err = np.abs(np.random.default_rng(1).normal(0, 0.3, 200))
+    nu, alpha, beta = params.T
+    expected = -stats.t.logpdf(err, df=2 * alpha, scale=np.sqrt(beta * (1 + nu) / (nu * alpha))).mean()
+    got = nig_loss(torch.from_numpy(params), torch.from_numpy(err), weight=0.0).item()
+    np.testing.assert_allclose(got, expected, rtol=1e-9)
+
+
+def test_evidential_quantiles_cover_their_level():
+    from scipy import stats
+
+    params = np.repeat(nig(1, seed=3), 200_000, axis=0)
+    nu, alpha, beta = params[0]
+    draws = np.abs(stats.t.rvs(df=2 * alpha, scale=np.sqrt(beta * (1 + nu) / (nu * alpha)), size=200_000,
+                               random_state=4))
+    q = evidential_quantiles(params, LEVELS)
+    np.testing.assert_allclose((draws[:, None] <= q).mean(0), LEVELS, atol=0.005)
+
+
+def test_an_evidential_head_gives_valid_parameters_and_its_epistemic_score():
+    torch.manual_seed(0)
+    head = ErrorHead(0, token_dim=8, output="evidential")
+    err = np.abs(np.random.default_rng(1).normal(0, 0.2, 10_000))
+    head.start_from(err, np.random.default_rng(4).normal(size=50), np.random.default_rng(5).normal(size=50))
+    out = head(*inputs()).detach().numpy()
+    assert out.shape == (500, 3) and np.all(out[:, [0, 2]] > 0) and np.all(out[:, 1] > 1)
+    q, score = head.predictions(out)
+    nu, alpha, beta = out.T
+    np.testing.assert_allclose(score, beta / (nu * (alpha - 1)), rtol=1e-5)
+    assert q.shape == (500, len(LEVELS)) and np.all(np.diff(q, axis=1) > 0)
+    np.testing.assert_allclose(np.median(q[:, -1]), np.quantile(err, 0.9), rtol=0.5)  # starts near the errors' scale
+
+
+def test_a_quantile_heads_score_is_its_90_percent_quantile():
+    q = np.sort(np.random.default_rng(0).uniform(0, 1, (10, len(LEVELS))), axis=1).astype(np.float32)
+    quantiles, score = ErrorHead(0, token_dim=8).predictions(q)
+    assert quantiles is q and np.array_equal(score, q[:, list(np.round(LEVELS, 2)).index(0.9)])

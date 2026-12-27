@@ -86,11 +86,14 @@ class VGGTBackbone:
         tokens = np.stack([t.numpy() for t in captured["tokens"]], axis=1)
         return out, tokens.reshape(len(out), len(layers), h, w, tokens.shape[-1])
 
-    def predict(self, images: Sequence[ImageLike]) -> BackboneOutput:
-        """Run on one clip; frame 0 defines the world frame."""
+    def predict(self, images: Sequence[ImageLike], transform=None) -> BackboneOutput:
+        """Run on one clip; frame 0 defines the world frame. transform: an optional function applied
+        to the preprocessed (S, 3, H, W) batch in [0, 1] before the model (an input perturbation)."""
         import torch
 
         batch, boxes = preprocess(images)
+        if transform is not None:
+            batch = transform(batch)
         batch = batch.to(self.device)
         with torch.inference_mode(), torch.autocast(
             device_type=self.device.split(":")[0], dtype=self.dtype, enabled=self.dtype != torch.float32

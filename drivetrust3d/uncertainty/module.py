@@ -171,8 +171,8 @@ class TrustModule:
 
     def head_score(self, output: BackboneOutput, depth: np.ndarray, tokens: np.ndarray,
                    channels: Sequence[str]) -> np.ndarray:
-        """(S, H, W) float32: minus the head's 90% error quantile (higher = more trusted, as a
-        confidence), NaN outside each image's content.
+        """(S, H, W) float32: minus the head's score (its 90% error quantile; higher = more trusted,
+        as a confidence), NaN outside each image's content.
 
         depth: the corrected depth in metres, as apply computes it; tokens: (S, h, w, C) or
         (S, 1, h, w, C) as VGGTBackbone.predict_with_tokens returns them, of the layer the head
@@ -193,7 +193,6 @@ class TrustModule:
         names = list(self.head_meta.get("camera_names", []))
         if self.head.n_cameras and any(c not in names for c in channels):
             raise ValueError(f"the head knows cameras {names}, not {list(channels)}")
-        level = int(np.flatnonzero(np.isclose(self.head.levels.cpu().numpy(), 0.9))[0])
         device = self.head.levels.device
         log_conf = LOG_CONFIDENCE[self.backbone]
         score = np.full((S, H, W), np.nan, dtype=np.float32)
@@ -210,8 +209,8 @@ class TrustModule:
                           torch.from_numpy(corners), torch.from_numpy(weights),
                           torch.from_numpy(conf.astype(np.float32)), torch.from_numpy(dep.astype(np.float32)),
                           torch.from_numpy(uv), torch.full((len(u),), camera, dtype=torch.long)]
-                q = self.head(*[t.to(device) for t in inputs])
-                score[i, y0:y0 + h, x0:x0 + w] = -q[:, level].cpu().numpy().reshape(h, w)
+                out = self.head(*[t.to(device) for t in inputs]).cpu().numpy()
+                score[i, y0:y0 + h, x0:x0 + w] = -self.head.predictions(out)[1].reshape(h, w)
         return score
 
     def apply(self, output: BackboneOutput, intrinsics: np.ndarray, channels: Sequence[str], scale: float,

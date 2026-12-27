@@ -18,10 +18,11 @@ calibrator (calibrator.py) fitted on the 5th turns the head's 90% quantile, the 
 camera into intervals. No scored scene reaches the head, its early stopping or its calibrator.
 The calibrator alone (the module so far) is fitted on the whole other half.
 
-Three heads (VARIANTS): tokens and the per-pixel inputs without the camera (the head a module
-ships: nothing in it belongs to one rig), the same with the camera, and the per-pixel inputs
-alone (the control: how much of the gain needs the tokens). Every fitted head and its calibrator
-are saved under --out/heads/.
+Three heads by default (VARIANTS): tokens and the per-pixel inputs without the camera (the head a
+module ships: nothing in it belongs to one rig), the same with the camera, and the per-pixel inputs
+alone (the control: how much of the gain needs the tokens). --variants "evidential (Trust3R)" adds
+the Trust3R baseline: the shipped head's network and inputs with Trust3R's evidential output,
+loss and score (head.py). Every fitted head and its calibrator are saved under --out/heads/.
 
 For a learning curve, --train-share 1/k trains each head on one of k disjoint subsets of its
 training scenes (--train-subset picks which); the scenes that stop training, calibrate and are
@@ -52,6 +53,7 @@ import argparse
 import copy
 import gc
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -79,7 +81,7 @@ from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
 )
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, LEVELS, auroc, interval_ece  # noqa: E402
 from drivetrust3d.uncertainty.calibrator import PixelCalibrator  # noqa: E402
-from drivetrust3d.uncertainty.head import ErrorHead, bilinear_corners, load_head, pinball_loss, save_head  # noqa: E402
+from drivetrust3d.uncertainty.head import ErrorHead, bilinear_corners, load_head, save_head  # noqa: E402
 from drivetrust3d.uncertainty.intervals import (  # noqa: E402
     I90,
     Calibrator,
@@ -91,7 +93,10 @@ from drivetrust3d.uncertainty.intervals import (  # noqa: E402
 )
 from drivetrust3d.uncertainty.module import TrustModule  # noqa: E402
 
-VARIANTS = {"tokens": (True, False), "tokens + camera": (True, True), "pixels only": (False, False)}  # (tokens, camera)
+VARIANTS = {"tokens": (True, False), "tokens + camera": (True, True), "pixels only": (False, False),
+            "evidential (Trust3R)": (True, False)}  # (tokens, camera)
+DEFAULT_VARIANTS = ("tokens", "tokens + camera", "pixels only")
+OUTPUT = {"evidential (Trust3R)": "evidential"}  # head.py's output; the others predict quantiles
 SHIPPED, CONTROL = "tokens", "pixels only"
 ROLES = ("validation", "train", "calibration", "train", "train")  # dealt in turn to the fitting half's scenes
 SHIP_ROLES = ("validation", "train", "calibration", "train", "train",
@@ -209,13 +214,14 @@ def mean_loss(model, data, store, frames, use_tokens, device, clips_per_block=5)
     with torch.no_grad():
         for fr, tok in blocks(store, store.clips(frames), use_tokens, clips_per_block):
             _, inputs, err = data.batch(fr, tok, device)
-            total += pinball_loss(model(*inputs), err, model.levels).item() * len(err)
+            total += model.loss(model(*inputs), err).item() * len(err)
             count += len(err)
     return total / count
 
 
 def predict(model, data, store, frames, device, clips_per_block=5):
-    """(pixel indices in ascending order, their quantiles (n, L) float32) for every pixel of the frames' clips."""
+    """(pixel indices in ascending order, their quantiles (n, L) float32, their score (n,): higher =
+    less trusted) for every pixel of the frames' clips."""
     model.eval()
     idx, q = [], []
     with torch.no_grad():
@@ -225,15 +231,16 @@ def predict(model, data, store, frames, device, clips_per_block=5):
             q.append(model(*inputs).cpu().numpy())
     idx, q = np.concatenate(idx), np.concatenate(q)
     order = np.argsort(idx, kind="stable")
-    return idx[order], q[order]
+    quantiles, score = model.predictions(q[order])
+    return idx[order], quantiles, score
 
 
-def train(data, store, n_cameras, train_frames, val_frames, use_tokens, args, device):
+def train(data, store, n_cameras, train_frames, val_frames, use_tokens, args, device, output="quantiles"):
     """Each epoch reads the training clips once, in random blocks of --clips-per-block, and takes
     steps of --images-per-step images drawn at random within a block."""
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    model = ErrorHead(n_cameras, use_tokens=use_tokens).to(device)
+    model = ErrorHead(n_cameras, use_tokens=use_tokens, output=output).to(device)
     tp = data.pixels(train_frames)
     model.start_from(data.err[tp].numpy(), data.log_conf[tp].numpy(), data.log_depth[tp].numpy())
     model.to(device)
@@ -246,7 +253,7 @@ def train(data, store, n_cameras, train_frames, val_frames, use_tokens, args, de
         for fr, tok in blocks(store, rng.permutation(store.clips(train_frames)), use_tokens, args.clips_per_block):
             for b in chunks(rng.permutation(len(fr)), args.images_per_step):
                 _, inputs, err = data.batch(fr[b], tok[b] if tok is not None else None, device)
-                loss = pinball_loss(model(*inputs), err, model.levels)
+                loss = model.loss(model(*inputs), err)
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
@@ -362,7 +369,7 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--variants", nargs="+", choices=list(VARIANTS), default=list(VARIANTS), help="heads to train")
+    p.add_argument("--variants", nargs="+", choices=list(VARIANTS), default=list(DEFAULT_VARIANTS), help="heads to train")
     p.add_argument("--train-share", type=float, default=1.0, help="1/k: train on one of k subsets of the training scenes")
     p.add_argument("--train-subset", type=int, default=0, help="which of the k subsets")
     p.add_argument("--no-predictions", action="store_true", help="skip predictions.npz (~9 bytes per pixel)")
@@ -424,18 +431,18 @@ def main() -> None:
             half = hmeta["trained_on_half"]
             label = f"{hmeta['variant']}, {hmeta['data'].split()[0]} " + ("all" if half is None else f"half {half}")
             print(f"Applying {path.name}: head ({label})", flush=True)
-            idx, q = predict(model, data, store, np.arange(len(px.frames)), device)
+            idx, q, score = predict(model, data, store, np.arange(len(px.frames)), device)
             assert np.array_equal(idx, rows)
             first, bound = first_covering(q, rows, x.err)
             methods[f"head ({label}), raw"] = (first, bound, bound)
-            xs = with_score(x, np.ones(n, dtype=bool), q[:, I90])
+            xs = with_score(x, np.ones(n, dtype=bool), score)
             own = PixelCalibrator.from_json(path.with_name(path.stem + "_calibrator.json"))
             first, bound = first_covering(own.table(), own.index(xs.conf, xs.depth, xs.camera, xs.camera_names), xs.err)
             methods[f"head ({label}) + its own calibrator"] = (first, bound, bound)
             first, bound = cross_fitted("calibrator", xs, folds)
             methods[f"head ({label}) + calibrator refitted here"] = (first, bound, bound)
-            applied.append((model, hmeta, label, q[:, I90].copy() if args.module else None))
-            del q, xs
+            applied.append((model, hmeta, label, score if args.module else None))
+            del q, score, xs
         meta_extra = {"heads_from": str(src)}
         if args.module:
             if len(applied) != 1:
@@ -457,8 +464,8 @@ def main() -> None:
               f"{counts['validation']}, calibrate on {counts['calibration']}", flush=True)
         model, history, best_epoch = train(data, store, 0, roles["train"], roles["validation"], True, args, device)
         hmeta = head_meta(SHIPPED, None, role_scenes, best_epoch, [], data_label, store, device)
-        ci, cq = predict(model, data, store, roles["calibration"], device)
-        xc = with_score(x, mask_of(ci, n), cq[:, I90])
+        ci, _, cs = predict(model, data, store, roles["calibration"], device)
+        xc = with_score(x, mask_of(ci, n), cs)
         module = TrustModule.fit(backbone_key(REPO_ROOT, args.config), xc.conf, xc.depth, xc.err, xc.camera,
                                  xc.camera_names, view_scores(bench_dirs, px.frames)[1],
                                  module_meta(args.config, data_label, counts["calibration"],
@@ -469,10 +476,10 @@ def main() -> None:
         module.calibrator.to_json(out_dir / "heads" / "tokens_trained_on_all_calibrator.json")
         print(f"Wrote {args.module}", flush=True)
         training[f"{SHIPPED}, all scenes"] = {"best_epoch": best_epoch, "history": history, "scenes": role_scenes}
-        del cq, xc
+        del cs, xc
 
         # Score the validation scenes: the module's calibrator never saw them; the baselines are fitted on the rest.
-        vi, vq = predict(model, data, store, roles["validation"], device)
+        vi, vq, vs = predict(model, data, store, roles["validation"], device)
         held = mask_of(vi, n)
         xv, rest = x.subset(held), x.subset(~held)
         for name in ("constant", "backbone", "calibrator"):
@@ -481,7 +488,7 @@ def main() -> None:
             methods[name] = (first, bound, -xv.conf if name == "backbone" else bound)
         first, bound = first_covering(vq, np.arange(len(vi)), xv.err)
         methods[f"head ({SHIPPED})"] = (first, bound, bound)
-        xs = with_score(x, held, vq[:, I90])
+        xs = with_score(x, held, vs)
         cal = module.calibrator
         first, bound = first_covering(cal.table(), cal.index(xs.conf, xs.depth, xs.camera, xs.camera_names), xs.err)
         methods[f"head ({SHIPPED}) + calibrator"] = (first, bound, bound)
@@ -492,11 +499,11 @@ def main() -> None:
         folds = frame_fold[px.frame_id]
         arrays = {"pixel": benchmark_pixel[held]}  # scripts/check_module.py finds the scored pixels by these
         meta_extra = {"ship": {**counts, "total": len(scenes), "module": str(args.module)}}
-        del model, vq, xs, rest, m
+        del model, vq, vs, xs, rest, m
     else:
         for name in args.variants:
             use_tokens, use_camera = VARIANTS[name]
-            raw, cal = [np.empty(n, dtype=np.int8), np.empty(n, dtype=np.float32)], \
+            raw, cal = [np.empty(n, dtype=np.int8), np.empty(n, dtype=np.float32), np.empty(n, dtype=np.float32)], \
                 [np.empty(n, dtype=np.int8), np.empty(n, dtype=np.float32)]
             for f in (0, 1):
                 roles, role_scenes = deal_roles(px, frame_fold, 1 - f, args.train_share, args.train_subset)
@@ -505,24 +512,25 @@ def main() -> None:
                       f"stop, {len(roles['calibration'])} calibrate), score half {f} ({len(test)} images)", flush=True)
                 n_cameras = len(x.camera_names) if use_camera else 0
                 model, history, best_epoch = train(data, store, n_cameras, roles["train"], roles["validation"],
-                                                   use_tokens, args, device)
-                ci, cq = predict(model, data, store, roles["calibration"], device)
-                calibrator = Calibrator(with_score(x, mask_of(ci, n), cq[:, I90]))
-                ti, tq = predict(model, data, store, test, device)
+                                                   use_tokens, args, device, OUTPUT.get(name, "quantiles"))
+                ci, _, cs = predict(model, data, store, roles["calibration"], device)
+                calibrator = Calibrator(with_score(x, mask_of(ci, n), cs))
+                ti, tq, ts = predict(model, data, store, test, device)
                 tm = mask_of(ti, n)
                 raw[0][tm], raw[1][tm] = first_covering(tq, np.arange(len(ti)), x.err[tm])
-                xt = with_score(x, tm, tq[:, I90])
+                raw[2][tm] = ts  # the head's own ranking score (the evidential head's is not its 90% bound)
+                xt = with_score(x, tm, ts)
                 cal[0][tm], cal[1][tm] = first_covering(calibrator.table(), calibrator.index(xt), xt.err)
-                stem = f"{name.replace(' + ', '_').replace(' ', '_')}_trained_on_half{1 - f}"
+                stem = f"{re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_')}_trained_on_half{1 - f}"
                 save_head(out_dir / "heads" / f"{stem}.pt", model,
                           head_meta(name, 1 - f, role_scenes, best_epoch, x.camera_names if use_camera else [],
                                     data_label, store, device))
                 calibrator.model.to_json(out_dir / "heads" / f"{stem}_calibrator.json")
                 training[f"{name}, scored half {f}"] = {"best_epoch": best_epoch, "history": history,
                                                         "scenes": role_scenes}
-                del model, cq, tq, xt
+                del model, cs, tq, ts, xt
                 gc.collect()
-            methods[f"head ({name})"] = (raw[0], raw[1], raw[1])
+            methods[f"head ({name})"] = tuple(raw)
             methods[f"head ({name}) + calibrator"] = (cal[0], cal[1], cal[1])
         meta_extra = {}
 
@@ -544,7 +552,8 @@ def main() -> None:
             **meta_extra}
     (out_dir / "results.json").write_text(json.dumps({"meta": meta, "slices": results, "checks": check,
                                                       "training": training}, indent=1))
-    saved = ["calibrator"] + [k for k in methods if k == f"head ({SHIPPED}) + calibrator"
+    baselines = {f"head ({v}) + calibrator" for v in VARIANTS if v not in DEFAULT_VARIANTS}
+    saved = ["calibrator"] + [k for k in methods if k == f"head ({SHIPPED}) + calibrator" or k in baselines
                               or (k.startswith(f"head ({SHIPPED},") and k.endswith("refitted here"))]
     if not args.no_predictions:
         np.savez(out_dir / "predictions.npz", fold=folds, **arrays, **{k.replace(" ", "_"): methods[k][1] for k in saved})
