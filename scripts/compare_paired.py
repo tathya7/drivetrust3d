@@ -98,7 +98,7 @@ def main() -> None:
                        "interval95": [float(lo), float(hi)], "scenes": int(ok.sum()),
                        "scenes_a_better": int((per_a > per_b).sum()), "scenes_b_better": int((per_b > per_a).sum())}
         results["pairs"].append({"a": [file_a, name_a], "b": [file_b, name_b], "slices": rows})
-        lines += ["", f"## {name_a} against {name_b}", "",
+        lines += ["", f"## {name_a} ({Path(file_a).parent.name}) against {name_b} ({Path(file_b).parent.name})", "",
                   "| slice | AUROC, first | AUROC, second | difference | 95% interval | scenes better, first | scenes better, second |",
                   "|---|---:|---:|---:|---:|---:|---:|"]
         for g, r in rows.items():

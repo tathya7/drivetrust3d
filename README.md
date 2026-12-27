@@ -187,9 +187,9 @@ with the head). On the 17 stopping scenes, which no calibrator saw, it reaches A
 0.824 for the half-trained heads on the same pixels and 0.704 for the calibrator, at 88.7%
 coverage (87.3%; calibrator 89.0%). That is slightly optimistic, since the head chose its epoch on
 these scenes. On Waymo it does no better than the half-trained heads (0.835 with the calibrator
-refitted, against 0.840 and 0.842): with one training run each, more nuScenes helps on nuScenes
-but not on a new rig. The Waymo
-module (`vggt_waymo_head.json`) is the same head with a calibrator fitted on all 50 segments.
+refitted, against 0.836 to 0.842 for six half-trained heads from three training runs, point 7):
+more nuScenes helps on nuScenes but not on a new rig. The shipped head is one training run. The
+Waymo module (`vggt_waymo_head.json`) is the same head with a calibrator fitted on all 50 segments.
 `check_module.py --head-run` loads the saved module and applies it clip by clip: 99.9998% of the
 stopping scenes' LiDAR pixels get the evaluation's 90% bound, and coverage, width and AUROC match.
 With a head, the module also needs the backbone's tokens:
@@ -200,9 +200,10 @@ module = TrustModule.load("outputs/models/vggt_nuscenes_head.json")
 trust = module.apply(output, K, channels, scale, cam_to_rig=extrinsics, steps=steps, tokens=tokens)
 ```
 
-**7. Against three published uncertainty methods, the head ranks failures best on every slice,
-but only just ahead of Trust3R's evidential head on the same features.** Each method was adapted
-to depth on VGGT (`drivetrust3d/baselines/`; Trust3R in `drivetrust3d/uncertainty/head.py`):
+**7. Against three published uncertainty methods, the head ranks failures best on every nuScenes
+slice in each of three training runs, but only just ahead of Trust3R's evidential head on the same
+features.** Each method was adapted to depth on VGGT (`drivetrust3d/baselines/`; Trust3R in
+`drivetrust3d/uncertainty/head.py`):
 
 - **Trust3R** ([arXiv 2605.19539](https://arxiv.org/abs/2605.19539)) trains an evidential head. Here
   it is the error head's network with Trust3R's output (a Normal-Inverse-Gamma prior), its loss and
@@ -219,7 +220,8 @@ to depth on VGGT (`drivetrust3d/baselines/`; Trust3R in `drivetrust3d/uncertaint
   score needs another VGGT pass with hooks and is left out; the feature score follows its code.
 
 Every method is scored on scenes it was not fitted on, as in point 6
-(`scripts/compare_baselines.py`). VGGT, focal-corrected, nuScenes:
+(`scripts/compare_baselines.py`). VGGT, focal-corrected, nuScenes, the first training run of each
+head (three runs below):
 
 | | AUROC | moving objects | night | rain | 40–80 m | failed after dropping 50% |
 |---|---:|---:|---:|---:|---:|---:|
@@ -235,22 +237,32 @@ Every method is scored on scenes it was not fitted on, as in point 6
 | Trust3R + calibrator | 0.824 | 0.749 | 0.770 | 0.771 | 0.783 | 7.2% |
 | error head + calibrator | **0.832** | **0.763** | **0.782** | **0.779** | **0.788** | **7.1%** |
 
-- **Trust3R:** the gap is small but holds across scenes. Resampling whole scenes
-  (`scripts/compare_paired.py`), the head leads by 0.006 overall (95% interval 0.004 to 0.009;
-  ahead on 106 of 170 scenes), and also at night, in rain (12 of 16 scenes) and at 40–80 m. On
-  moving objects the interval includes zero (−0.009 to +0.017), and Trust3R is ahead on more scenes
-  (79 of 142). On Waymo, with the calibrator refitted, both nuScenes heads lead their Trust3R
-  counterparts (0.840 and 0.842 against 0.833 and 0.836; ahead on 35 and 36 of 50 segments), and
-  on moving objects one leads and one trails. Each method is one training run, which the
-  intervals do not cover. The gain over the calibrator comes from reading VGGT's tokens at each
-  pixel and calibrating per rig; which of the two losses trains the head matters little.
-- **Calibration** is the calibrator's for both: their 90% intervals hold 89.0% and 88.7% of LiDAR
-  depths, with calibration error 0.008 and 0.010.
+- **Trust3R:** the gap is small but holds across scenes and training runs. Both heads were
+  trained three times (seeds 0, 1, 2: the initial weights and the order of batches; the scenes
+  each half trains, stops and calibrates on stay fixed; `scripts/compare_seeds.py`). On nuScenes
+  the head leads in every run on every slice: overall 0.832 against 0.825 on average, and its
+  worst run (0.830) is above Trust3R's best (0.826). Resampling whole scenes within each run
+  (`scripts/compare_paired.py`), the lead overall is 0.005 to 0.009, every 95% interval above zero
+  (ahead on 106 to 128 of 170 scenes), and the same holds at night, in rain, on CAM_BACK and at
+  40–80 m. Moving objects move most between runs (the head 0.748 to 0.767, Trust3R 0.727 to
+  0.746). There the head leads by 0.016 on average: by 0.004 in the first run, whose interval
+  includes zero (−0.009 to +0.017), and by 0.024 and 0.021 in the other two, whose intervals do
+  not. On Waymo, with the calibrator refitted, there are six pairs (two nuScenes halves, three
+  runs). The head leads overall in five, four of them beyond the interval (0.839 against 0.833 on
+  average); in the third run the two are level (+0.003 and −0.002, both intervals include zero).
+  On Waymo's moving objects it leads in four of six pairs, one of them beyond the interval. The
+  gain over the calibrator comes from reading VGGT's tokens at each pixel and calibrating per rig;
+  which of the two losses trains the head matters little.
+- **Calibration** is the calibrator's for both: over the three runs their 90% intervals hold
+  89.05% and 88.85% of LiDAR depths on average, with calibration error 0.008 to 0.010 and 0.006
+  to 0.010. The head's intervals are slightly narrower (log width 0.452 against 0.459).
 - **ReVar3R:** its photometric spread ranks failures better than VGGT's confidence and the
   calibrator, most of all on moving objects (0.73 against 0.63–0.65), but 0.1 below the head at 8
-  times the compute. Fusing (EQ) does worse than the photometric spread alone, since it averages
-  in two weaker scores. On Waymo's 10 segments, where VGGT's confidence already ranks well, the
-  photometric spread falls below it (0.837 against 0.845; the head 0.870 and 0.875).
+  times the compute. On ReVar3R's 34 scenes both heads stay above it on moving objects in all
+  three runs (the head 0.763 to 0.792, Trust3R 0.739 to 0.771). Fusing (EQ) does worse than the
+  photometric spread alone, since it averages in two weaker scores. On Waymo's 10 segments,
+  where VGGT's confidence already ranks well, the photometric spread falls below it (0.837
+  against 0.845; the head 0.870 and 0.875).
 - **RobustVGGT:** as a filter for depth it does not help. Dropping the 20% of images it trusts
   least leaves 26.2% of LiDAR pixels failed, against 23.4% by VGGT's mean confidence and 22.6% by
   the head's mean bound (27.8% keeping all). At its threshold it rejects 44% of nuScenes images,
@@ -273,9 +285,10 @@ Every method is scored on scenes it was not fitted on, as in point 6
 - Intervals are fitted on LiDAR pixels between 1 and 80 m. Sky and farther surfaces get intervals
   that nothing has checked.
 - The flag thresholds (10% least confident, 30° off the rig) were set by hand, not tuned.
-- The error head is trained for VGGT only; Pi3X exposes no tokens here yet. Each head is one
-  training run: the spread between runs is known only from the learning curve's disjoint subsets
-  (0.002–0.005 AUROC).
+- The error head is trained for VGGT only; Pi3X exposes no tokens here yet. Three training runs
+  of the half-trained head and of Trust3R show how much training alone moves them: up to 0.003
+  AUROC overall, up to 0.02 on moving objects. The shipped head, the learning curve's heads and
+  Waymo's own head are one run each.
 - The head transfers to Waymo, one other rig with one lens shared by its cameras. Whether a head
   trained on several rigs carries over better is untested.
 - The baselines are adaptations: Trust3R without its depth correction and with this repository's
@@ -600,6 +613,22 @@ python scripts/compare_baselines.py --config configs/experiments/vggt_nuscenes_t
 python scripts/compare_baselines.py --config configs/experiments/vggt_waymo_val.yaml --predictions outputs/head/vggt_nuscenes_to_waymo/predictions.npz outputs/head/vggt_nuscenes_ship_to_waymo/predictions.npz outputs/head/trust3r_nuscenes_to_waymo/predictions.npz --out outputs/baselines/vggt_waymo
 python scripts/compare_paired.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --pair outputs/head/vggt_nuscenes/predictions.npz "head (tokens) + calibrator" outputs/head/trust3r_nuscenes/predictions.npz "head (evidential (Trust3R)) + calibrator" --out outputs/baselines/vggt_nuscenes
 python scripts/compare_paired.py --config configs/experiments/vggt_waymo_val.yaml --pair outputs/head/vggt_nuscenes_to_waymo/predictions.npz "head (tokens, nuScenes half 0) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 0) + calibrator refitted here" --pair outputs/head/vggt_nuscenes_to_waymo/predictions.npz "head (tokens, nuScenes half 1) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 1) + calibrator refitted here" --out outputs/baselines/vggt_waymo
+```
+
+Two more training runs of the head and of Trust3R (seeds 1 and 2; about 1.5 hours for all
+eight), then their spread and the paired comparison of each run:
+
+```bash
+for seed in 1 2; do
+  python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --variants tokens --seed $seed --out outputs/head/seeds/tokens_seed$seed
+  python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --variants "evidential (Trust3R)" --seed $seed --out outputs/head/seeds/trust3r_seed$seed
+  python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/seeds/tokens_seed$seed --out outputs/head/seeds/tokens_seed${seed}_to_waymo
+  python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/seeds/trust3r_seed$seed --out outputs/head/seeds/trust3r_seed${seed}_to_waymo
+done
+python scripts/compare_seeds.py --entry "error head" "head (tokens) + calibrator" outputs/head/vggt_nuscenes outputs/head/seeds/tokens_seed1 outputs/head/seeds/tokens_seed2 --entry "Trust3R" "head (evidential (Trust3R)) + calibrator" outputs/head/trust3r_nuscenes outputs/head/seeds/trust3r_seed1 outputs/head/seeds/trust3r_seed2 --diff "error head" "Trust3R" --out outputs/baselines/vggt_nuscenes_seeds
+python scripts/compare_seeds.py --entry "error head, half 0" "head (tokens, nuScenes half 0) + calibrator refitted here" outputs/head/vggt_nuscenes_to_waymo outputs/head/seeds/tokens_seed1_to_waymo outputs/head/seeds/tokens_seed2_to_waymo --entry "error head, half 1" "head (tokens, nuScenes half 1) + calibrator refitted here" outputs/head/vggt_nuscenes_to_waymo outputs/head/seeds/tokens_seed1_to_waymo outputs/head/seeds/tokens_seed2_to_waymo --entry "Trust3R, half 0" "head (evidential (Trust3R), nuScenes half 0) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo outputs/head/seeds/trust3r_seed1_to_waymo outputs/head/seeds/trust3r_seed2_to_waymo --entry "Trust3R, half 1" "head (evidential (Trust3R), nuScenes half 1) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo outputs/head/seeds/trust3r_seed1_to_waymo outputs/head/seeds/trust3r_seed2_to_waymo --diff "error head, half 0" "Trust3R, half 0" --diff "error head, half 1" "Trust3R, half 1" --out outputs/baselines/vggt_waymo_seeds
+python scripts/compare_paired.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --pair outputs/head/vggt_nuscenes/predictions.npz "head (tokens) + calibrator" outputs/head/trust3r_nuscenes/predictions.npz "head (evidential (Trust3R)) + calibrator" --pair outputs/head/seeds/tokens_seed1/predictions.npz "head (tokens) + calibrator" outputs/head/seeds/trust3r_seed1/predictions.npz "head (evidential (Trust3R)) + calibrator" --pair outputs/head/seeds/tokens_seed2/predictions.npz "head (tokens) + calibrator" outputs/head/seeds/trust3r_seed2/predictions.npz "head (evidential (Trust3R)) + calibrator" --out outputs/baselines/vggt_nuscenes_seeds
+python scripts/compare_paired.py --config configs/experiments/vggt_waymo_val.yaml --pair outputs/head/vggt_nuscenes_to_waymo/predictions.npz "head (tokens, nuScenes half 0) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 0) + calibrator refitted here" --pair outputs/head/vggt_nuscenes_to_waymo/predictions.npz "head (tokens, nuScenes half 1) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 1) + calibrator refitted here" --pair outputs/head/seeds/tokens_seed1_to_waymo/predictions.npz "head (tokens, nuScenes half 0) + calibrator refitted here" outputs/head/seeds/trust3r_seed1_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 0) + calibrator refitted here" --pair outputs/head/seeds/tokens_seed1_to_waymo/predictions.npz "head (tokens, nuScenes half 1) + calibrator refitted here" outputs/head/seeds/trust3r_seed1_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 1) + calibrator refitted here" --pair outputs/head/seeds/tokens_seed2_to_waymo/predictions.npz "head (tokens, nuScenes half 0) + calibrator refitted here" outputs/head/seeds/trust3r_seed2_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 0) + calibrator refitted here" --pair outputs/head/seeds/tokens_seed2_to_waymo/predictions.npz "head (tokens, nuScenes half 1) + calibrator refitted here" outputs/head/seeds/trust3r_seed2_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 1) + calibrator refitted here" --out outputs/baselines/vggt_waymo_seeds
 ```
 
 Replace `vggt` with `pi3x` for the other backbone (all but the error head and the baselines). Pi3X given the true intrinsics runs the
