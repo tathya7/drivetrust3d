@@ -65,11 +65,11 @@ class VGGTBackbone:
     def describe(self) -> dict:
         return {"name": self.name, "checkpoint": self.checkpoint, "device": self.device, "dtype": str(self.dtype)}
 
-    def predict_with_tokens(self, images: Sequence[ImageLike], layers: Sequence[int] = (LAST_LAYER,)):
+    def predict_with_tokens(self, images: Sequence[ImageLike], layers: Sequence[int] = (LAST_LAYER,), transform=None):
         """predict, plus the aggregator's patch tokens at the given layers: (S, len(layers), h, w, C)
         float16, with h x w the patch grid (input size / 14) and C = 2048 (frame and global attention
         outputs, concatenated as VGGT's heads read them). The tokens are taken by a hook, so the
-        depth is computed exactly as by predict."""
+        depth is computed exactly as by predict. transform: as for predict."""
         captured = {}
 
         def hook(module, inputs, output):
@@ -78,7 +78,7 @@ class VGGTBackbone:
 
         handle = self.model.aggregator.register_forward_hook(hook)
         try:
-            out = self.predict(images)
+            out = self.predict(images, transform=transform)
         finally:
             handle.remove()
         W, H = out.image_size
