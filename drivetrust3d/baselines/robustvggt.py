@@ -16,6 +16,7 @@ from __future__ import annotations
 import numpy as np
 
 GLOBAL_CHANNELS = slice(1024, 2048)  # the global-attention half of VGGT's 2048-channel tokens
+THRESHOLD = 0.4  # the code's default: views below it on the min-max score are dropped
 
 
 def feature_scores(tokens: np.ndarray) -> np.ndarray:

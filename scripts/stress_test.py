@@ -20,6 +20,9 @@ pixels failed, the coverage and log width of each module's 90% bound, and failur
 per image, how well each score singles out the corrupted image (the module's mean bound over the
 image, VGGT's mean confidence, RobustVGGT's feature score, the rotation error against the rig) and
 how often the module flags it. One file per clip in <out>/clips: an interrupted run resumes.
+
+--figures CLIP_ID ... reruns those clips (of the selected ones) and draws each condition as the
+module sees it (drivetrust3d/viz.py) into <out>/figures.
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from drivetrust3d.backbones import load_backbone  # noqa: E402
 from drivetrust3d.backbones.images import pick_device  # noqa: E402
-from drivetrust3d.baselines.robustvggt import feature_scores, min_max  # noqa: E402
+from drivetrust3d.baselines.robustvggt import THRESHOLD as ROBUST_THRESHOLD, feature_scores, min_max  # noqa: E402
 from drivetrust3d.cache.clip_cache import git_state, load_clip  # noqa: E402
 from drivetrust3d.corrupt import (  # noqa: E402
     BATCH_CORRUPTIONS,
@@ -122,8 +125,9 @@ def build_modules(px, x, bench_dirs, run: Path, backbone: str, device: str):
     return modules, frame_fold
 
 
-def run_clip(backbone, modules, source, clips_cfg, job, j, truth_px) -> dict:
-    """Every condition for one clip -> arrays to save (pixels and images of all conditions)."""
+def run_clip(backbone, modules, source, clips_cfg, job, j, truth_px, figure_dir: Path = None) -> dict:
+    """Every condition for one clip -> arrays to save (pixels and images of all conditions); with
+    figure_dir, also a figure per condition."""
     c, scene, partner, path = job
     cached, meta = load_clip(path)
     S = len(cached)
@@ -173,6 +177,20 @@ def run_clip(backbone, modules, source, clips_cfg, job, j, truth_px) -> dict:
         })
         robust = min_max(feature_scores(np.asarray(tokens)[:, 0]))
         views = trust["head"].views
+        if figure_dir is not None:
+            import matplotlib.pyplot as plt
+
+            from drivetrust3d.viz import input_images, trust_figure
+
+            what = "clean" if cond == "clean" else f"{cond}, {meta['channels'][view]}"
+            note = {"noise": "noise", "blur": "blurred", "black": "black frame",
+                    "outlier": f"image from {other.clip_id.rsplit('_', 1)[0]}"}.get(cond)
+            fig = trust_figure(input_images(images, transform), trust["head"], lidar=lidar_full[keep],
+                               title=f"{meta['clip_id']} ({what})", notes={int(new[view]): note} if note else None,
+                               subtitle="VGGT, focal-corrected, one LiDAR scale per clip; the module (error head and "
+                                        "calibrator) was fitted on the other half of the scenes.")
+            fig.savefig(figure_dir / f"{meta['clip_id']}_{cond}.png", dpi=130)
+            plt.close(fig)
         view_rows.append({
             "v_cond": np.full(len(keep), k, dtype=np.int8), "v_image": keep, "v_corrupted": keep == view,
             "v_flagged": views.flagged, "v_rank": views.confidence_rank, "v_rig": views.rig_error,
@@ -211,6 +229,9 @@ def view_metrics(d: dict, mask: np.ndarray) -> dict:
     out["flagged_other"] = float(flag[~pos].mean())
     out["off_rig_other"] = float(np.mean(d["v_rig"][mask][~pos] > RIG_FLAG_DEG))
     out["off_rig_corrupted"] = float(np.mean(d["v_rig"][mask][pos] > RIG_FLAG_DEG)) if pos.any() else float("nan")
+    rejected = d["v_robust"][mask] < ROBUST_THRESHOLD
+    out["robust_rejected_corrupted"] = float(rejected[pos].mean()) if pos.any() else float("nan")
+    out["robust_rejected_other"] = float(rejected[~pos].mean())
     return out
 
 
@@ -226,7 +247,9 @@ def report(clip_files, out_dir: Path, header: dict) -> None:
         results["pixels"][cond] = {"corrupted image": pixel_metrics(d, c & d["corrupted"]),
                                    "other images": pixel_metrics(d, c & ~d["corrupted"]),
                                    "other images, moving objects": pixel_metrics(d, c & ~d["corrupted"] & d["moving"])}
-        results["images"][cond] = view_metrics(d, d["v_cond"] == k)
+        # View 0 is never corrupted and scores as the most ordinary image by construction (RobustVGGT compares
+        # every view with it, and it sets the frame), so the corrupted image is ranked among views 1 to S-1.
+        results["images"][cond] = view_metrics(d, (d["v_cond"] == k) & (d["v_image"] != 0))
     (out_dir / "results.json").write_text(json.dumps(results, indent=1))
 
     pct = lambda x: f"{100 * x:.1f}%"
@@ -253,17 +276,22 @@ def report(clip_files, out_dir: Path, header: dict) -> None:
         lines.append("")
     names = list(results["images"]["noise"]["auroc"])
     lines += ["## Finding the corrupted image", "",
-              "AUROC of each per-image score for the corrupted image against the clip's other images (higher = less "
+              "AUROC of each per-image score for the corrupted image against the clip's other images except the "
+              "first (never corrupted, and ordinary by construction to RobustVGGT and the rig check). Higher = less "
               "trusted: the module's mean 90% bound, minus VGGT's mean confidence, minus RobustVGGT's feature score, the "
-              f"rotation error against the rig); flagged: the module's flag (low confidence rank or more than "
-              f"{RIG_FLAG_DEG:g}° off the rig).", "",
-              "| condition | " + " | ".join(names) + " | flagged, corrupted | flagged, other | other images off the rig |",
-              "|---|" + "---:|" * (len(names) + 3)]
+              f"rotation error against the rig. Flagged: the module's flag (low confidence rank or more than "
+              f"{RIG_FLAG_DEG:g}° off the rig). RobustVGGT rejects: below its code's threshold ({ROBUST_THRESHOLD:g}) on "
+              "the min-max score.", "",
+              "| condition | " + " | ".join(names) + " | flagged, corrupted | flagged, other | other images off the rig | "
+              "RobustVGGT rejects, corrupted | RobustVGGT rejects, other |",
+              "|---|" + "---:|" * (len(names) + 5)]
     for cond in CONDITIONS:
         m = results["images"][cond]
         row = " | ".join(f3(m["auroc"][n]) if not np.isnan(m["auroc"][n]) else "–" for n in names)
         fc = pct(m["flagged_corrupted"]) if not np.isnan(m["flagged_corrupted"]) else "–"
-        lines.append(f"| {cond} | {row} | {fc} | {pct(m['flagged_other'])} | {pct(m['off_rig_other'])} |")
+        rc = pct(m["robust_rejected_corrupted"]) if not np.isnan(m["robust_rejected_corrupted"]) else "–"
+        lines.append(f"| {cond} | {row} | {fc} | {pct(m['flagged_other'])} | {pct(m['off_rig_other'])} | {rc} | "
+                     f"{pct(m['robust_rejected_other'])} |")
     (out_dir / "report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"Wrote {out_dir / 'report.md'}")
@@ -276,6 +304,7 @@ def main() -> None:
     p.add_argument("--every", type=int, default=5, help="every k-th scene of each benchmark, sorted by night and name")
     p.add_argument("--clips-per-scene", type=int, default=2)
     p.add_argument("--max-clips", type=int, help="stop after this many new clips")
+    p.add_argument("--figures", nargs="+", default=[], metavar="CLIP_ID", help="rerun these clips and draw each condition")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--device", default="auto")
     args = p.parse_args()
@@ -291,10 +320,14 @@ def main() -> None:
     todo = [(j, job) for j, job in enumerate(jobs) if not (out_dir / "clips" / job[3].name).exists()]
     if args.max_clips is not None:
         todo = todo[:args.max_clips]
+    unknown = set(args.figures) - {job[3].stem for job in jobs}
+    if unknown:
+        sys.exit(f"--figures: {sorted(unknown)} are not among the selected clips")
+    figures = [(j, job) for j, job in enumerate(jobs) if job[3].stem in args.figures]
     print(f"{len(jobs)} clips in {len({j[1] for j in jobs})} scenes, {len(todo)} to run -> {out_dir}", flush=True)
     git = git_state(REPO_ROOT)
 
-    if todo:
+    if todo or figures:
         device = pick_device(args.device)
         px = load_benchmark_pixels(bench_dirs, FOCAL_CORRECTED)
         x = Features(px)
@@ -306,7 +339,7 @@ def main() -> None:
         for i, f in enumerate(px.frames):
             clip_frames.setdefault(f["clip_id"], []).append(i)
         truth = {}
-        for j, job in todo:
+        for j, job in todo + figures:
             g = clip_frames[job[3].stem]
             a, b = starts[g[0]], starts[g[-1] + 1]
             truth[j] = (px.frame_id[a:b] - g[0], u[a:b], v[a:b], px.gt[a:b].astype(np.float64), px.motion[a:b],
@@ -324,6 +357,11 @@ def main() -> None:
             arrays = run_clip(backbone, modules, sources[job[0]], exps[job[0]]["clips"], job, j, truth[j])
             np.savez(out_dir / "clips" / job[3].name, **arrays)
             print(f"[{n}/{len(todo)}] {job[3].stem}: {len(CONDITIONS)} conditions in {time.time() - t:.0f} s", flush=True)
+        if figures:
+            (out_dir / "figures").mkdir(exist_ok=True)
+        for j, job in figures:
+            run_clip(backbone, modules, sources[job[0]], exps[job[0]]["clips"], job, j, truth[j], out_dir / "figures")
+            print(f"Drew {job[3].stem} -> {out_dir / 'figures'}", flush=True)
 
     done = [out_dir / "clips" / job[3].name for job in jobs if (out_dir / "clips" / job[3].name).exists()]
     if done:

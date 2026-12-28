@@ -28,6 +28,7 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from drivetrust3d.baselines.robustvggt import THRESHOLD as ROBUST_THRESHOLD  # noqa: E402
 from drivetrust3d.cache.clip_cache import git_state  # noqa: E402
 from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     FOCAL_CORRECTED,
@@ -43,7 +44,6 @@ from drivetrust3d.uncertainty.module import RIG_FLAG_DEG  # noqa: E402
 SLICES = ("moving objects", "night", "rain", "CAM_BACK", "40–80 m")  # the plan's success slices and the hard ones
 DROPS = (0.2, 0.5)
 IMAGE_DROP = 0.2
-ROBUST_THRESHOLD = 0.4  # RobustVGGT code's default rejection threshold on the min-max score
 REVAR3R = REPO_ROOT / "outputs" / "baselines" / "revar3r"
 ROBUSTVGGT = REPO_ROOT / "outputs" / "baselines" / "robustvggt"
 

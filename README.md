@@ -9,7 +9,8 @@ a plug-in uncertainty module that tells a driving stack which pixels, poses and 
 > nuScenes scenes and 50 Waymo segments. v0.2, the uncertainty module, is in progress on the `v0.2`
 > branch: a focal-length correction, a per-rig pixel calibrator, a camera pose check, a
 > downstream test, an error head on VGGT's own features, one entry point that applies them to a
-> clip, and a comparison with three published uncertainty methods so far.
+> clip, a comparison with three published uncertainty methods, and stress tests with one camera
+> corrupted, so far.
 
 ## v0.2 so far: the uncertainty module
 
@@ -273,6 +274,49 @@ head (three runs below):
   images exactly when the rig's extrinsics are known; without them, this score would be the better
   flag.
 
+**8. When one camera fails, the module widens its intervals for faults VGGT can see, but not for a
+sharp image of the wrong place.** `scripts/stress_test.py` corrupts one camera image in each of 68
+clips, two from each of 34 nuScenes scenes (every fifth scene, half at night), in five ways
+(`drivetrust3d/corrupt/`): Gaussian noise and blur at ImageNet-C's middle severity, a black frame,
+an outlier view (the same camera's image from another scene of the same light), or the image left
+out. The first image, where VGGT sets the world frame, is never corrupted. VGGT runs again on each
+clip, and modules fitted on the other half of the scenes score it; rerun clean, the clips
+reproduce the cached depth exactly. On the corrupted image (the head is the error head with its
+calibrator; flagged by the module's image flag):
+
+| fault | failed | coverage, head | coverage, calibrator | log width, head | flagged |
+|---|---:|---:|---:|---:|---:|
+| none (the same image, clean) | 27.2% | 90.1% | 90.8% | 0.457 | 23.5% |
+| noise | 41.8% | 84.3% | 85.6% | 0.546 | 48.5% |
+| blur | 53.7% | 78.8% | 72.7% | 0.773 | 64.7% |
+| black frame | 99.3% | 4.7% | 2.9% | 1.506 | 100% |
+| outlier view | 63.7% | 55.7% | 64.5% | 0.504 | 75.0% |
+
+- **Noise and blur** lower VGGT's confidence, and the head widens its intervals (a typical
+  interval of ×1.58 becomes ×1.73 and ×2.17), though by less than the error grows: coverage falls
+  to 84% and 79%. Under blur the head keeps more coverage than the calibrator alone (79% against
+  73%). The flag marks half the noisy images and two thirds of the blurred ones, against 26–28% of
+  the clips' other images (23% when clean: the rear cameras VGGT turns at night, point 4, and the
+  least confident images).
+- **A black frame** is flagged every time. Its depth is all wrong (99% of LiDAR pixels fail) and
+  no interval covers it, but a stack that heeds the flag does not use it.
+- **An outlier view** is the module's blind spot. VGGT is about as confident on the wrong image as
+  on the right one, and so is the head: its intervals barely widen (×1.66), 64% of the depth
+  fails, and the intervals hold 56% of it. Ranked against the clip's other images (the first
+  left out), the module's mean bound finds the outlier at chance (AUROC 0.50). The flag catches
+  three in four, mostly because VGGT places them off the rig (rig error, AUROC 0.80); the rest go
+  unmarked. RobustVGGT's feature score finds them best by far (AUROC 0.97). As its code applies
+  it (min-max across the clip, threshold 0.4), it would also reject half the clean images (51%),
+  so it is not a flag as it stands.
+- **The other cameras** change little when one image is corrupted or left out. 28.3% of their
+  LiDAR pixels fail when clean and 28.7% with one camera dropped (the head's coverage 88.4% both),
+  so the module runs on a clip missing a camera. A black frame disturbs them most (34.4% fail);
+  there the head's intervals hold 85.7% of their depth and the calibrator's 90.5%.
+
+`scripts/stress_test.py --figures CLIP_ID ...` draws a clip under each fault
+(`drivetrust3d/viz.py`): each camera's image above the module's 90% interval, the LiDAR returns
+where the depth is off by 1.25× or more, and each flagged image with its reason.
+
 ### Limitations of v0.2 so far
 
 - The calibrator needs LiDAR from each rig to be fitted; across rigs it does not hold.
@@ -293,6 +337,9 @@ head (three runs below):
   trained on several rigs carries over better is untested.
 - The baselines are adaptations: Trust3R without its depth correction and with this repository's
   training protocol, ReVar3R on a fifth of the scenes, and RobustVGGT without its attention score.
+- The stress tests corrupt one camera at a time, at one severity, in 68 nuScenes clips; faults in
+  several cameras at once, and Waymo, are untested. A quarter of the outlier views, those VGGT
+  keeps on the rig, get narrow intervals and no flag.
 
 ## v0.1 findings
 
@@ -631,7 +678,16 @@ python scripts/compare_paired.py --config configs/experiments/vggt_nuscenes_trai
 python scripts/compare_paired.py --config configs/experiments/vggt_waymo_val.yaml --pair outputs/head/vggt_nuscenes_to_waymo/predictions.npz "head (tokens, nuScenes half 0) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 0) + calibrator refitted here" --pair outputs/head/vggt_nuscenes_to_waymo/predictions.npz "head (tokens, nuScenes half 1) + calibrator refitted here" outputs/head/trust3r_nuscenes_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 1) + calibrator refitted here" --pair outputs/head/seeds/tokens_seed1_to_waymo/predictions.npz "head (tokens, nuScenes half 0) + calibrator refitted here" outputs/head/seeds/trust3r_seed1_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 0) + calibrator refitted here" --pair outputs/head/seeds/tokens_seed1_to_waymo/predictions.npz "head (tokens, nuScenes half 1) + calibrator refitted here" outputs/head/seeds/trust3r_seed1_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 1) + calibrator refitted here" --pair outputs/head/seeds/tokens_seed2_to_waymo/predictions.npz "head (tokens, nuScenes half 0) + calibrator refitted here" outputs/head/seeds/trust3r_seed2_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 0) + calibrator refitted here" --pair outputs/head/seeds/tokens_seed2_to_waymo/predictions.npz "head (tokens, nuScenes half 1) + calibrator refitted here" outputs/head/seeds/trust3r_seed2_to_waymo/predictions.npz "head (evidential (Trust3R), nuScenes half 1) + calibrator refitted here" --out outputs/baselines/vggt_waymo_seeds
 ```
 
-Replace `vggt` with `pi3x` for the other backbone (all but the error head and the baselines). Pi3X given the true intrinsics runs the
+The stress tests rerun VGGT six times per clip (68 clips in about an hour, 14 GB of memory at
+most; a stopped run resumes), then draw two clips under each fault:
+
+```bash
+python scripts/stress_test.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --head-run outputs/head/vggt_nuscenes --every 5 --clips-per-scene 2 --out outputs/stress/vggt_nuscenes
+python scripts/stress_test.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --head-run outputs/head/vggt_nuscenes --every 5 --clips-per-scene 2 --out outputs/stress/vggt_nuscenes --figures scene-1075_025 scene-0036_010
+```
+
+Replace `vggt` with `pi3x` for the other backbone (all but the error head, the baselines and the
+stress tests). Pi3X given the true intrinsics runs the
 backbone again, on all clips of 20 day and 20 night scenes, with its own configs and cache
 (`cache/known_k`):
 
@@ -804,7 +860,8 @@ drivetrust3d/
                 error head on backbone tokens, rig check, interval methods
   baselines/    published methods to compare against: ReVar3R's perturbation spread, RobustVGGT's
                 feature score (Trust3R's evidential output is an option of the error head)
-  corrupt/      empty for now: stress tests (outlier view, dropped camera, noise, blur)
+  corrupt/      stress tests: one camera image noisy, blurred, black, from another scene, or left out
+  viz.py        the trust figure: each camera's image above the module's interval map
 scripts/        command-line entry points
 docs/figures/   figures shown in this README
 notebooks/      Kaggle runner for GPU extraction
