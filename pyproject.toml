@@ -17,6 +17,9 @@ dependencies = [
     "scipy>=1.10",  # KD-trees for LiDAR sweep registration
 ]
 
+[project.scripts]
+drivetrust3d = "drivetrust3d.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 # Waymo Open Dataset v2 ships as parquet tables, one file per segment and component.

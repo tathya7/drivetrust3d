@@ -9,8 +9,8 @@ a plug-in uncertainty module that tells a driving stack which pixels, poses and 
 > nuScenes scenes and 50 Waymo segments. v0.2, the uncertainty module, is in progress on the `v0.2`
 > branch: a focal-length correction, a per-rig pixel calibrator, a camera pose check, a
 > downstream test, an error head on VGGT's own features, one entry point that applies them to a
-> clip, a comparison with three published uncertainty methods, and stress tests with one camera
-> corrupted, so far.
+> clip, a comparison with three published uncertainty methods, stress tests with one camera
+> corrupted, and a `drivetrust3d` command that runs it on a clip, so far.
 
 ## v0.2 so far: the uncertainty module
 
@@ -868,6 +868,55 @@ On a 16 GB Mac, a clip of one moment × 6 cameras takes about 8 s with either ba
 clips take 2–3 minutes, as memory runs short. `notebooks/kaggle_extract_vggt.ipynb` runs the
 extraction on Kaggle's free T4.
 
+## Running the module on a clip
+
+The `drivetrust3d` command runs VGGT and the module on one moment of a camera rig. It needs the
+VGGT install above and a module file. Module files are not published yet; until they are, make
+them with the v0.2 steps under Reproduce. On nuScenes (mini is enough), the first command lists the
+scenes and the second runs one keyframe:
+
+```bash
+cd ~/projects/DriveTrust3D
+source .venv/bin/activate
+drivetrust3d nuscenes --dataroot data/nuscenes --module outputs/models/vggt_nuscenes_head.json
+drivetrust3d nuscenes --dataroot data/nuscenes --scene scene-0916 --keyframe 20 --module outputs/models/vggt_nuscenes_head.json
+```
+
+It uses the keyframe's calibration (focal correction, rig check) and its LiDAR (the clip's
+metric scale), prints a verdict per camera and writes `trust.npz` (depth, 90% interval, flags),
+`summary.json` and `trust.png` (the trust figure) to `outputs/demo/scene-0916_020/`:
+
+```
+Scale: 19.07 (from LiDAR); 0 of 6 images flagged
+camera             90% interval  verdict
+CAM_FRONT                 x1.56  ok
+CAM_FRONT_RIGHT           x1.64  ok
+...
+```
+
+The interval column is each image's median: the depth is within that factor of the truth 90% of
+the time. Three of nuScenes-mini's scenes (scene-0061, scene-1077 and scene-1094) helped fit the
+shipped module, and one more (scene-1100) chose its head's training epoch; the command says so
+when it runs one of them, as their intervals there are optimistic.
+
+Your own images of one moment work too, the front camera first, with a JSON file naming each
+image's camera as the module knows them (for the nuScenes module, `CAM_FRONT` and so on):
+
+```bash
+drivetrust3d images front.jpg front_right.jpg back_right.jpg back.jpg back_left.jpg front_left.jpg --cameras cameras.json --module outputs/models/vggt_nuscenes_head.json --name mine
+```
+
+```json
+{"channels": ["CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_BACK_RIGHT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_FRONT_LEFT"]}
+```
+
+Add `"intrinsics"` (one 3×3 matrix per image, at its own size) for the focal correction and
+`"cam_to_rig"` (one 4×4 pose per image) for the rig check. Without LiDAR the module assumes its
+rig's typical scale, the median over the clips it was fitted on: the depth is then relative (on
+nuScenes, half the clips' scales are more than 1.25× from it), but the interval widths and the
+flags hold. Give `--scale` if the metric scale is known. On a rig the module was not fitted on,
+the intervals are not calibrated (point 2: one fit per rig).
+
 ## Layout
 
 ```
@@ -884,6 +933,7 @@ drivetrust3d/
                 feature score (Trust3R's evidential output is an option of the error head)
   corrupt/      stress tests: one camera image noisy, blurred, black, from another scene, or left out
   viz.py        the trust figure: each camera's image above the module's interval map
+  run.py, cli.py  one clip through VGGT and the module, and the `drivetrust3d` command around it
 scripts/        command-line entry points
 docs/figures/   figures shown in this README
 notebooks/      Kaggle runner for GPU extraction
