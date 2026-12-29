@@ -289,5 +289,15 @@ def test_a_module_saved_before_the_similarity_check_loads_without_it(tmp_path):
     record = json.loads((tmp_path / "m.json").read_text())
     record["format"] = 2
     del record["similarity_quantiles"]
+    del record["typical_scale"]
     (tmp_path / "old.json").write_text(json.dumps(record))
-    assert TrustModule.load(tmp_path / "old.json").similarity_quantiles == {}
+    old = TrustModule.load(tmp_path / "old.json")
+    assert old.similarity_quantiles == {} and old.typical_scale is None
+
+
+def test_the_typical_scale_is_saved(tmp_path):
+    module = fitted()
+    assert module.typical_scale is None
+    module.typical_scale = 21.5
+    module.save(tmp_path / "m.json")
+    assert TrustModule.load(tmp_path / "m.json").typical_scale == 21.5

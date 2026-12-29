@@ -158,19 +158,21 @@ class TrustModule:
     head: Optional[object] = None  # head.ErrorHead; with one, the calibrator reads head_score, not the confidence
     head_meta: dict = field(default_factory=dict)  # as scripts/train_head.py saves it: patch size, camera names, ...
     similarity_quantiles: dict = field(default_factory=dict)  # {camera: calibration images' similarity at RANKS}
+    typical_scale: Optional[float] = None  # median LiDAR scale of the calibration clips, for a clip without LiDAR
 
     @classmethod
     def fit(cls, backbone: str, conf: np.ndarray, depth: np.ndarray, err: np.ndarray, camera: np.ndarray,
             camera_names: Sequence[str], view_conf: np.ndarray, meta: Optional[dict] = None,
             head=None, head_meta: Optional[dict] = None, view_similarity: Optional[np.ndarray] = None,
-            view_channels: Optional[Sequence[str]] = None) -> "TrustModule":
+            view_channels: Optional[Sequence[str]] = None, typical_scale: Optional[float] = None) -> "TrustModule":
         """Fit on LiDAR-scored calibration data of one backbone and rig.
 
         Per LiDAR pixel: the backbone's confidence (with a head: the head's score, head_score, on
         pixels it did not train on), its focal-corrected depth after the clip's scale (metres),
         err = |log(depth / LiDAR depth)| and the camera as an index into camera_names. Per
         calibration image: view_confidence(), and optionally first_image_similarity() (NaN for each
-        clip's first image) with the image's camera in view_channels.
+        clip's first image) with the image's camera in view_channels. typical_scale: the median of
+        the calibration clips' LiDAR scales (benchmark_pixels.typical_scale), kept for clips without LiDAR.
         """
         if backbone not in LOG_CONFIDENCE:
             raise ValueError(f"unknown backbone {backbone!r}; known: {sorted(LOG_CONFIDENCE)}")
@@ -179,7 +181,7 @@ class TrustModule:
         quantiles = np.quantile(np.asarray(view_conf, dtype=np.float64), RANKS)
         similar = {} if view_similarity is None else similarity_quantiles(view_similarity, view_channels)
         return cls(backbone, cal, quantiles, dict(meta or {}, images=int(len(view_conf))), head, dict(head_meta or {}),
-                   similar)
+                   similar, None if typical_scale is None else float(typical_scale))
 
     def save(self, path: Union[str, Path]) -> None:
         """One JSON file; a head goes next to it as <name>.head.pt."""
@@ -187,7 +189,8 @@ class TrustModule:
         path.parent.mkdir(parents=True, exist_ok=True)
         record = {"format": FORMAT, "backbone": self.backbone, "meta": self.meta,
                   "view_quantiles": self.view_quantiles.tolist(), "calibrator": self.calibrator.to_dict(),
-                  "similarity_quantiles": {k: np.asarray(v).tolist() for k, v in self.similarity_quantiles.items()}}
+                  "similarity_quantiles": {k: np.asarray(v).tolist() for k, v in self.similarity_quantiles.items()},
+                  "typical_scale": self.typical_scale}
         if self.head is not None:
             from drivetrust3d.uncertainty.head import save_head
 
@@ -208,7 +211,7 @@ class TrustModule:
             head, head_meta = load_head(path.with_name(d["head"]), device)
         similar = {k: np.array(v) for k, v in d.get("similarity_quantiles", {}).items()}
         return cls(d["backbone"], PixelCalibrator.from_dict(d["calibrator"]), np.array(d["view_quantiles"]),
-                   d.get("meta", {}), head, head_meta, similar)
+                   d.get("meta", {}), head, head_meta, similar, d.get("typical_scale"))
 
     def head_score(self, output: BackboneOutput, depth: np.ndarray, tokens: np.ndarray,
                    channels: Sequence[str]) -> np.ndarray:

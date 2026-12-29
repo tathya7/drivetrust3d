@@ -78,6 +78,7 @@ from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     edge_pixels,
     load_benchmark_pixels,
     slice_panels,
+    typical_scale,
     view_scores,
     view_similarity,
 )
@@ -118,7 +119,8 @@ def keep_frames(px: BenchmarkPixels, keep: np.ndarray):
     new_id = np.cumsum(keep) - 1
     m = keep[px.frame_id]
     sub = BenchmarkPixels([f for f, k in zip(px.frames, keep) if k], new_id[px.frame_id[m]].astype(px.frame_id.dtype),
-                          px.gt[m], px.aligned[m], px.conf[m], px.motion[m], px.accumulated[m])
+                          px.gt[m], px.aligned[m], px.conf[m], px.motion[m], px.accumulated[m],
+                          None if px.clip_scale is None else px.clip_scale[keep])
     return sub, m
 
 
@@ -457,7 +459,7 @@ def main() -> None:
                                      module_meta(args.config, data_label, len(scenes), "every scene here",
                                                  f"{label} ({src})"), model, hmeta,
                                      view_similarity(SIMILARITY_DIR, bench_dirs, px.frames),
-                                     [f["channel"] for f in px.frames])
+                                     [f["channel"] for f in px.frames], typical_scale(px))
             module.save(resolve(args.module))
             meta_extra["module"] = str(args.module)
             print(f"Wrote {args.module}: the head {label} and a calibrator fitted on all {n:,} pixels here", flush=True)
@@ -476,7 +478,8 @@ def main() -> None:
                                  module_meta(args.config, data_label, counts["calibration"],
                                              f"the {counts['calibration']} calibration scenes",
                                              f"{SHIPPED}, trained on {counts['train']} scenes"), model, hmeta,
-                                 view_similarity(SIMILARITY_DIR, bench_dirs, px.frames), [f["channel"] for f in px.frames])
+                                 view_similarity(SIMILARITY_DIR, bench_dirs, px.frames), [f["channel"] for f in px.frames],
+                                 typical_scale(px))
         module.save(resolve(args.module))
         save_head(out_dir / "heads" / "tokens_trained_on_all.pt", model, hmeta)
         module.calibrator.to_json(out_dir / "heads" / "tokens_trained_on_all_calibrator.json")

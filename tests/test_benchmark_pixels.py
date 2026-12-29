@@ -3,7 +3,7 @@ import csv
 import numpy as np
 import pytest
 
-from drivetrust3d.eval.benchmark_pixels import load_benchmark_pixels, slice_panels
+from drivetrust3d.eval.benchmark_pixels import load_benchmark_pixels, slice_panels, typical_scale
 
 
 def write_run(folder, scenes, night):
@@ -58,9 +58,30 @@ def test_focal_corrected_alignment_rescales_each_image_before_the_shared_scale(t
     pred = np.array([5, 10, 15, 10, 20, 30], np.float32)  # half the true depth; doubled on CAM_BACK
     np.savez(folder / "pixels.npz", frame_id=np.repeat([0, 1], 3).astype(np.int32), pred=pred, gt=gt,
              conf=np.ones(6, np.float32), motion=np.zeros(6, np.uint8))
-    np.testing.assert_allclose(load_benchmark_pixels(folder, "clip_scale_focal").aligned, gt, rtol=1e-6)
-    shared = load_benchmark_pixels(folder, "clip_scale").aligned  # the stored scale, 1.0: no correction
-    np.testing.assert_allclose(shared, pred)
+    focal = load_benchmark_pixels(folder, "clip_scale_focal")
+    np.testing.assert_allclose(focal.aligned, gt, rtol=1e-6)
+    np.testing.assert_allclose(focal.clip_scale, 2.0)  # the clip's scale, before each image's focal factor
+    shared = load_benchmark_pixels(folder, "clip_scale")
+    np.testing.assert_allclose(shared.aligned, pred)  # the stored scale, 1.0: no correction
+    assert shared.clip_scale is None
+    with pytest.raises(ValueError):
+        typical_scale(shared)
+
+
+def test_the_typical_scale_is_the_median_over_clips_not_images(tmp_path):
+    folder = tmp_path / "run"
+    folder.mkdir()
+    clips = ["a_000"] * 4 + ["b_000", "c_000"]  # clip a has four images, b and c one each
+    rows = [{"frame_id": i, "clip_id": c, "scene": c[0], "channel": "CAM_FRONT", "night": "False", "rain": "False",
+             "focal_true": 100.0, "focal_pred": 100.0} for i, c in enumerate(clips)]
+    with open(folder / "frames.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    scale = np.array([10.0] * 4 + [20.0, 30.0])  # LiDAR depth over predicted depth, per image
+    np.savez(folder / "pixels.npz", frame_id=np.arange(6, dtype=np.int32), pred=np.ones(6, np.float32),
+             gt=scale.astype(np.float32), conf=np.ones(6, np.float32), motion=np.zeros(6, np.uint8))
+    assert typical_scale(load_benchmark_pixels(folder, "clip_scale_focal")) == pytest.approx(20.0)
 
 
 def test_focal_corrected_alignment_needs_focal_columns(tmp_path):

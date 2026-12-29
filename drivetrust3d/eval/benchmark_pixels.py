@@ -17,7 +17,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Sequence, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -66,6 +66,9 @@ class BenchmarkPixels:
     conf: np.ndarray  # the backbone's own depth confidence
     motion: np.ndarray  # BACKGROUND / STATIC_OBJECT / MOVING_OBJECT
     accumulated: np.ndarray  # bool: depth from an added neighbouring sweep (False without them)
+    # Per frame, for clip_scale_focal: the clip's LiDAR scale before each image's focal factor, as
+    # lidar_scale() fits it for one clip. None for other alignments.
+    clip_scale: Optional[np.ndarray] = None
 
     def __len__(self) -> int:
         return len(self.gt)
@@ -82,7 +85,7 @@ def load_benchmark_pixels(bench_dirs: Union[Path, Sequence[Path]], alignment: st
     """
     if isinstance(bench_dirs, (str, Path)):
         bench_dirs = [bench_dirs]
-    frames, parts, seen = [], [], {}
+    frames, parts, seen, scales = [], [], {}, []
     for d in map(Path, bench_dirs):
         px = np.load(d / "pixels.npz")
         with open(d / "frames.csv") as f:
@@ -94,7 +97,8 @@ def load_benchmark_pixels(bench_dirs: Union[Path, Sequence[Path]], alignment: st
         fid = px["frame_id"]
         if alignment == FOCAL_CORRECTED:
             factor = focal_factors(rows)
-            scale = factor * clip_scales([f["clip_id"] for f in rows], fid, px["pred"], px["gt"], factor)
+            scales.append(clip_scales([f["clip_id"] for f in rows], fid, px["pred"], px["gt"], factor))
+            scale = factor * scales[-1]
             shift = np.zeros(len(rows))
         else:
             scale = np.array([float(f[f"{alignment}/scale"]) for f in rows])
@@ -105,7 +109,17 @@ def load_benchmark_pixels(bench_dirs: Union[Path, Sequence[Path]], alignment: st
                       px["conf"], px["motion"], acc))
         frames += rows
     fid, gt, aligned, conf, motion, acc = (np.concatenate(a) for a in zip(*parts))
-    return BenchmarkPixels(frames, fid, gt, aligned, conf, motion, acc)
+    return BenchmarkPixels(frames, fid, gt, aligned, conf, motion, acc, np.concatenate(scales) if scales else None)
+
+
+def typical_scale(px: BenchmarkPixels) -> float:
+    """The median clip scale over the clips of px (clip_scale_focal): the scale to assume for a clip
+    without LiDAR. Its depth is then relative, off by that clip's own scale, but the depth bands the
+    intervals were calibrated in stay roughly right."""
+    if px.clip_scale is None:
+        raise ValueError("typical_scale needs pixels loaded with the clip_scale_focal alignment")
+    per_clip = {f["clip_id"]: s for f, s in zip(px.frames, px.clip_scale)}
+    return float(np.median(list(per_clip.values())))
 
 
 def view_scores(bench_dirs: Sequence[Path], frames: Sequence[dict]) -> Tuple[np.ndarray, np.ndarray]:
