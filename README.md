@@ -871,15 +871,17 @@ extraction on Kaggle's free T4.
 ## Running the module on a clip
 
 The `drivetrust3d` command runs VGGT and the module on one moment of a camera rig. It needs the
-VGGT install above and a module file. Module files are not published yet; until they are, make
-them with the v0.2 steps under Reproduce. On nuScenes (mini is enough), the first command lists the
-scenes and the second runs one keyframe:
+VGGT install above and a module file. The nuScenes module is on the Hugging Face Hub
+([tathyab/drivetrust3d](https://huggingface.co/tathyab/drivetrust3d)), and `--module hf:...`
+downloads it; a module you fitted with the v0.2 steps under Reproduce works the same from its
+path. On nuScenes (mini is enough), the first command lists the scenes and the second runs one
+keyframe:
 
 ```bash
 cd ~/projects/DriveTrust3D
 source .venv/bin/activate
-drivetrust3d nuscenes --dataroot data/nuscenes --module outputs/models/vggt_nuscenes_head.json
-drivetrust3d nuscenes --dataroot data/nuscenes --scene scene-0916 --keyframe 20 --module outputs/models/vggt_nuscenes_head.json
+drivetrust3d nuscenes --dataroot data/nuscenes --module hf:tathyab/drivetrust3d/vggt_nuscenes_head.json
+drivetrust3d nuscenes --dataroot data/nuscenes --scene scene-0916 --keyframe 20 --module hf:tathyab/drivetrust3d/vggt_nuscenes_head.json
 ```
 
 It uses the keyframe's calibration (focal correction, rig check) and its LiDAR (the clip's
@@ -903,7 +905,7 @@ Your own images of one moment work too, the front camera first, with a JSON file
 image's camera as the module knows them (for the nuScenes module, `CAM_FRONT` and so on):
 
 ```bash
-drivetrust3d images front.jpg front_right.jpg back_right.jpg back.jpg back_left.jpg front_left.jpg --cameras cameras.json --module outputs/models/vggt_nuscenes_head.json --name mine
+drivetrust3d images front.jpg front_right.jpg back_right.jpg back.jpg back_left.jpg front_left.jpg --cameras cameras.json --module hf:tathyab/drivetrust3d/vggt_nuscenes_head.json --name mine
 ```
 
 ```json
@@ -959,4 +961,6 @@ the backbones you evaluate: [VGGT](https://github.com/facebookresearch/vggt) and
 
 Code: MIT (see `LICENSE`). The VGGT-1B and Pi3X weights are CC-BY-NC-4.0 (π3's code is
 BSD-3-Clause) and are downloaded separately; nuScenes and Waymo data are under their own
-research-only terms and are never included in this repository.
+research-only terms and are never included in this repository. The nuScenes module on the
+Hugging Face Hub was fitted on nuScenes, so it is released under nuScenes' licence, CC BY-NC-SA
+4.0 (non-commercial), and is not endorsed by Motional.
