@@ -12,7 +12,8 @@ and per camera image, in one call.
 
 A module with an error head (head.py, trained by scripts/train_head.py) also needs the backbone's
 patch tokens: output, tokens = backbone.predict_with_tokens(clip.images), then
-module.apply(output, K, ..., tokens=tokens).
+module.apply(output, K, ..., tokens=tokens). The tokens also give the similarity check below, with
+or without a head.
 
 It joins the module's three parts, each using only what a driving stack has at run time:
 - camera (focal.py): each image's depth times true / predicted focal length, and the lens check
@@ -22,7 +23,10 @@ It joins the module's three parts, each using only what a driving stack has at r
   the backbone's confidence: the head reads the backbone's tokens and ranks pixels by error, the
   calibrator (fitted per rig on pixels the head never trained on) turns its score into intervals;
 - camera (rig.py): how far the backbone places each camera from its known orientation on the rig,
-  and the image's mean confidence ranked against the calibration images'.
+  and the image's mean confidence ranked against the calibration images'. Given the backbone's
+  tokens (VGGT), also how alike each image's last-layer features are to the first image's
+  (RobustVGGT's feature similarity), ranked against the same camera's calibration images. An image
+  of another place keeps the narrow intervals of a sharp one; this check looks for it.
 
 The module is fitted per backbone and rig on LiDAR-scored data (scripts/fit_module.py) and needs
 no LiDAR when applied, except for one metric scale per clip: the backbones' depth is not metric,
@@ -42,6 +46,7 @@ from typing import List, Optional, Sequence, Union
 import numpy as np
 
 from drivetrust3d.backbones.base import BackboneOutput
+from drivetrust3d.baselines.robustvggt import feature_scores
 from drivetrust3d.eval.depth import MIN_ALIGNED_DEPTH
 from drivetrust3d.eval.uncertainty import LEVELS
 from drivetrust3d.uncertainty.calibrator import N_CONF_BINS, PixelCalibrator
@@ -53,8 +58,10 @@ LOG_CONFIDENCE = {"vggt": np.log, "pi3x": lambda c: c}
 RANKS = np.linspace(0.0, 1.0, 101)  # the calibration images' confidence is kept at these shares
 LOW_CONFIDENCE = 0.1  # flag images less confident than this share of the calibration images
 RIG_FLAG_DEG = 30.0  # flag images whose camera the backbone turns more than this off the rig
-FORMAT = 2  # 2: an optional error head, saved next to the JSON file
-READS = (1, 2)
+LOW_SIMILARITY = 0.1  # flag images less like the first image than this share of their camera's calibration images
+MIN_SIMILARITY_IMAGES = 20  # a camera needs this many calibration images for the similarity check
+FORMAT = 3  # 2: an optional error head, saved next to the JSON file; 3: per-camera feature similarity
+READS = (1, 2, 3)
 HEAD_SUFFIX = ".head.pt"
 
 
@@ -83,6 +90,29 @@ def lidar_scale(output: BackboneOutput, intrinsics: np.ndarray, lidar_depth: np.
     return float(np.median(lidar_depth[has].astype(np.float64) / (factor[image] * output.depth[has])))
 
 
+def first_image_similarity(tokens: np.ndarray) -> np.ndarray:
+    """(S,) each image's last-layer feature similarity with the clip's first image (RobustVGGT's
+    raw feature score); tokens (S, h, w, C) or (S, 1, h, w, C) as predict_with_tokens returns them."""
+    tokens = np.asarray(tokens)
+    if tokens.ndim == 5 and tokens.shape[1] == 1:
+        tokens = tokens[:, 0]
+    if tokens.ndim != 4:
+        raise ValueError(f"tokens of shape {tokens.shape}; expected (S, h, w, C) or (S, 1, h, w, C)")
+    return feature_scores(tokens)
+
+
+def similarity_quantiles(similarity: np.ndarray, channels: Sequence[str]) -> dict:
+    """{camera: its calibration images' similarity at RANKS}, over the finite values (each clip's
+    first image is the reference and has none); cameras with too few images are left out."""
+    similarity, channels = np.asarray(similarity, dtype=np.float64), np.asarray(channels)
+    out = {}
+    for name in dict.fromkeys(channels.tolist()):
+        values = similarity[(channels == name) & np.isfinite(similarity)]
+        if len(values) >= MIN_SIMILARITY_IMAGES:
+            out[name] = np.quantile(values, RANKS)
+    return out
+
+
 @dataclass
 class ViewTrust:
     """Per camera image of the clip."""
@@ -92,7 +122,11 @@ class ViewTrust:
     rig_error: np.ndarray  # degrees between predicted and true camera orientation; NaN without a rig
     confidence: np.ndarray  # mean log-scale backbone confidence over the image
     confidence_rank: np.ndarray  # share of the calibration images less confident than this one
-    flagged: np.ndarray  # bool: rig_error above the rig threshold, or confidence_rank below its share
+    flagged: np.ndarray  # bool: rig_error above the rig threshold, or either rank below its share
+    # Feature similarity with the first image, and the share of the same camera's calibration images
+    # less similar; NaN for the first image, without tokens, or for a camera the module never saw.
+    similarity: Optional[np.ndarray] = None
+    similarity_rank: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -123,31 +157,37 @@ class TrustModule:
     meta: dict = field(default_factory=dict)
     head: Optional[object] = None  # head.ErrorHead; with one, the calibrator reads head_score, not the confidence
     head_meta: dict = field(default_factory=dict)  # as scripts/train_head.py saves it: patch size, camera names, ...
+    similarity_quantiles: dict = field(default_factory=dict)  # {camera: calibration images' similarity at RANKS}
 
     @classmethod
     def fit(cls, backbone: str, conf: np.ndarray, depth: np.ndarray, err: np.ndarray, camera: np.ndarray,
             camera_names: Sequence[str], view_conf: np.ndarray, meta: Optional[dict] = None,
-            head=None, head_meta: Optional[dict] = None) -> "TrustModule":
+            head=None, head_meta: Optional[dict] = None, view_similarity: Optional[np.ndarray] = None,
+            view_channels: Optional[Sequence[str]] = None) -> "TrustModule":
         """Fit on LiDAR-scored calibration data of one backbone and rig.
 
         Per LiDAR pixel: the backbone's confidence (with a head: the head's score, head_score, on
         pixels it did not train on), its focal-corrected depth after the clip's scale (metres),
         err = |log(depth / LiDAR depth)| and the camera as an index into camera_names. Per
-        calibration image: view_confidence().
+        calibration image: view_confidence(), and optionally first_image_similarity() (NaN for each
+        clip's first image) with the image's camera in view_channels.
         """
         if backbone not in LOG_CONFIDENCE:
             raise ValueError(f"unknown backbone {backbone!r}; known: {sorted(LOG_CONFIDENCE)}")
         cal = PixelCalibrator.fit(conf, depth, err, LEVELS, camera=camera, camera_names=camera_names,
                                   n_conf_bins=N_CONF_BINS)
         quantiles = np.quantile(np.asarray(view_conf, dtype=np.float64), RANKS)
-        return cls(backbone, cal, quantiles, dict(meta or {}, images=int(len(view_conf))), head, dict(head_meta or {}))
+        similar = {} if view_similarity is None else similarity_quantiles(view_similarity, view_channels)
+        return cls(backbone, cal, quantiles, dict(meta or {}, images=int(len(view_conf))), head, dict(head_meta or {}),
+                   similar)
 
     def save(self, path: Union[str, Path]) -> None:
         """One JSON file; a head goes next to it as <name>.head.pt."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         record = {"format": FORMAT, "backbone": self.backbone, "meta": self.meta,
-                  "view_quantiles": self.view_quantiles.tolist(), "calibrator": self.calibrator.to_dict()}
+                  "view_quantiles": self.view_quantiles.tolist(), "calibrator": self.calibrator.to_dict(),
+                  "similarity_quantiles": {k: np.asarray(v).tolist() for k, v in self.similarity_quantiles.items()}}
         if self.head is not None:
             from drivetrust3d.uncertainty.head import save_head
 
@@ -166,8 +206,9 @@ class TrustModule:
             from drivetrust3d.uncertainty.head import load_head
 
             head, head_meta = load_head(path.with_name(d["head"]), device)
+        similar = {k: np.array(v) for k, v in d.get("similarity_quantiles", {}).items()}
         return cls(d["backbone"], PixelCalibrator.from_dict(d["calibrator"]), np.array(d["view_quantiles"]),
-                   d.get("meta", {}), head, head_meta)
+                   d.get("meta", {}), head, head_meta, similar)
 
     def head_score(self, output: BackboneOutput, depth: np.ndarray, tokens: np.ndarray,
                    channels: Sequence[str]) -> np.ndarray:
@@ -216,7 +257,8 @@ class TrustModule:
     def apply(self, output: BackboneOutput, intrinsics: np.ndarray, channels: Sequence[str], scale: float,
               cam_to_rig: Optional[np.ndarray] = None, steps: Optional[Sequence[int]] = None,
               level: float = 0.9, low_confidence: float = LOW_CONFIDENCE,
-              rig_deg: float = RIG_FLAG_DEG, tokens: Optional[np.ndarray] = None) -> Trust:
+              rig_deg: float = RIG_FLAG_DEG, tokens: Optional[np.ndarray] = None,
+              low_similarity: float = LOW_SIMILARITY) -> Trust:
         """Trust for one clip of this module's backbone.
 
         intrinsics: (S, 3, 3) each image's true intrinsics at the backbone input
@@ -228,7 +270,8 @@ class TrustModule:
             (the vehicle frame from calibration, or global poses); None skips the rig check.
         steps: the moment of each image; None = all images are of one moment.
         level: one of the calibrated levels (0.1 ... 0.9).
-        tokens: the backbone's patch tokens for this clip; needed if and only if the module has a head.
+        tokens: the backbone's last-layer patch tokens for this clip (predict_with_tokens); needed
+            if the module has a head, and they give the similarity check if it was fitted with one.
         """
         levels = self.calibrator.levels
         j = np.flatnonzero(np.isclose(levels, level))
@@ -263,7 +306,16 @@ class TrustModule:
         else:
             rig = rig_rotation_errors(output.cam_from_world, cam_to_rig, output.intrinsics, intrinsics,
                                       np.zeros(S, dtype=int) if steps is None else steps)
-        flagged = (rank < low_confidence) | (np.nan_to_num(rig, nan=0.0) > rig_deg)
+        similarity, similarity_rank = np.full(S, np.nan), np.full(S, np.nan)
+        if tokens is not None and self.similarity_quantiles:
+            similarity = first_image_similarity(tokens)
+            similarity[0] = np.nan  # the reference
+            for i in range(1, S):
+                q = self.similarity_quantiles.get(channels[i])
+                if q is not None:
+                    similarity_rank[i] = np.interp(similarity[i], q, RANKS)
+        flagged = ((rank < low_confidence) | (np.nan_to_num(rig, nan=0.0) > rig_deg)
+                   | (np.nan_to_num(similarity_rank, nan=1.0) < low_similarity))
         views = ViewTrust(list(channels), lens_disagreement(np.asarray(intrinsics)[:, 0, 0], output.intrinsics[:, 0, 0]),
-                          rig, conf, rank, flagged)
+                          rig, conf, rank, flagged, similarity, similarity_rank)
         return Trust(depth, bound, float(levels[j[0]]), factor, float(scale), views)

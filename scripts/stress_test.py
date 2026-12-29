@@ -18,8 +18,10 @@ gets one metric scale from its LiDAR pixels (lidar_scale), as everywhere here.
 Reported per condition: on the corrupted image and on the clip's other images, the share of LiDAR
 pixels failed, the coverage and log width of each module's 90% bound, and failure-detection AUROC;
 per image, how well each score singles out the corrupted image (the module's mean bound over the
-image, VGGT's mean confidence, RobustVGGT's feature score, the rotation error against the rig) and
-how often the module flags it. One file per clip in <out>/clips: an interrupted run resumes.
+image, VGGT's mean confidence, RobustVGGT's feature score, the rotation error against the rig, the
+module's similarity rank) and how often the module flags it, by each of its checks. Both modules
+have the similarity check (scripts/robustvggt.py's output for the calibration images). One file
+per clip in <out>/clips: an interrupted run resumes.
 
 --figures CLIP_ID ... reruns those clips (of the selected ones) and draws each condition as the
 module sees it (drivetrust3d/viz.py) into <out>/figures.
@@ -61,15 +63,25 @@ from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     benchmark_runs,
     load_benchmark_pixels,
     view_scores,
+    view_similarity,
 )
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, auroc  # noqa: E402
 from drivetrust3d.gt.motion import MOVING_OBJECT  # noqa: E402
 from drivetrust3d.uncertainty.calibrator import PixelCalibrator  # noqa: E402
 from drivetrust3d.uncertainty.head import load_head  # noqa: E402
 from drivetrust3d.uncertainty.intervals import Features, frame_folds  # noqa: E402
-from drivetrust3d.uncertainty.module import RANKS, RIG_FLAG_DEG, TrustModule, lidar_scale  # noqa: E402
+from drivetrust3d.uncertainty.module import (  # noqa: E402
+    LOW_CONFIDENCE,
+    LOW_SIMILARITY,
+    RANKS,
+    RIG_FLAG_DEG,
+    TrustModule,
+    lidar_scale,
+    similarity_quantiles,
+)
 
 CONDITIONS = ("clean",) + CORRUPTIONS
+SIMILARITY_DIR = REPO_ROOT / "outputs" / "baselines" / "robustvggt"  # scripts/robustvggt.py's output
 MODULES = ("head", "calibrator")
 FAILED = np.log(DELTA_THRESHOLD)
 
@@ -111,16 +123,20 @@ def build_modules(px, x, bench_dirs, run: Path, backbone: str, device: str):
     frame_fold = frame_folds(px)
     folds = frame_fold[px.frame_id]
     _, ref_conf = view_scores(bench_dirs, px.frames)
+    ref_sim = view_similarity(SIMILARITY_DIR, bench_dirs, px.frames)
+    channels = np.array([f["channel"] for f in px.frames])
     modules = {name: [] for name in MODULES}
     for f in (0, 1):
         quantiles = np.quantile(ref_conf[frame_fold != f], RANKS)
+        similar = similarity_quantiles(ref_sim[frame_fold != f], channels[frame_fold != f])
         stem = run / "heads" / f"tokens_trained_on_half{1 - f}"
         head, head_meta = load_head(stem.with_suffix(".pt"), device)
         modules["head"].append(TrustModule(backbone, PixelCalibrator.from_json(f"{stem}_calibrator.json"),
-                                           quantiles, {}, head, head_meta))
+                                           quantiles, {}, head, head_meta, similar))
         t = x.subset(folds != f)
         modules["calibrator"].append(TrustModule.fit(backbone, t.conf, t.depth, t.err, t.camera, t.camera_names,
-                                                     ref_conf[frame_fold != f]))
+                                                     ref_conf[frame_fold != f], view_similarity=ref_sim[frame_fold != f],
+                                                     view_channels=channels[frame_fold != f]))
         del t
     return modules, frame_fold
 
@@ -194,7 +210,7 @@ def run_clip(backbone, modules, source, clips_cfg, job, j, truth_px, figure_dir:
         view_rows.append({
             "v_cond": np.full(len(keep), k, dtype=np.int8), "v_image": keep, "v_corrupted": keep == view,
             "v_flagged": views.flagged, "v_rank": views.confidence_rank, "v_rig": views.rig_error,
-            "v_conf": views.confidence, "v_robust": robust,
+            "v_conf": views.confidence, "v_robust": robust, "v_sim": views.similarity, "v_srank": views.similarity_rank,
             **{f"v_bound_{name}": np.nanmean(trust[name].bound.reshape(len(keep), -1), axis=1) for name in MODULES},
         })
     arrays = {key: np.concatenate([r[key] for r in px_rows]) for key in px_rows[0]}
@@ -220,18 +236,18 @@ def pixel_metrics(d: dict, mask: np.ndarray) -> dict:
 
 def view_metrics(d: dict, mask: np.ndarray) -> dict:
     pos = d["v_corrupted"][mask]
+    srank = np.nan_to_num(d["v_srank"][mask], nan=1.0)  # no rank (a camera never seen) = not flagged
     scores = {f"module bound ({name})": d[f"v_bound_{name}"][mask] for name in MODULES}
-    scores |= {"VGGT confidence": -d["v_conf"][mask], "RobustVGGT": -d["v_robust"][mask], "rig error": d["v_rig"][mask]}
+    scores |= {"VGGT confidence": -d["v_conf"][mask], "RobustVGGT": -d["v_robust"][mask], "rig error": d["v_rig"][mask],
+               "similarity rank": -srank}
     out = {"images": int(mask.sum()), "corrupted": int(pos.sum())}
     out["auroc"] = {k: auroc(s.astype(np.float64), pos) if 0 < pos.sum() < len(pos) else float("nan") for k, s in scores.items()}
-    flag = d["v_flagged"][mask]
-    out["flagged_corrupted"] = float(flag[pos].mean()) if pos.any() else float("nan")
-    out["flagged_other"] = float(flag[~pos].mean())
-    out["off_rig_other"] = float(np.mean(d["v_rig"][mask][~pos] > RIG_FLAG_DEG))
-    out["off_rig_corrupted"] = float(np.mean(d["v_rig"][mask][pos] > RIG_FLAG_DEG)) if pos.any() else float("nan")
-    rejected = d["v_robust"][mask] < ROBUST_THRESHOLD
-    out["robust_rejected_corrupted"] = float(rejected[pos].mean()) if pos.any() else float("nan")
-    out["robust_rejected_other"] = float(rejected[~pos].mean())
+    low, off = d["v_rank"][mask] < LOW_CONFIDENCE, d["v_rig"][mask] > RIG_FLAG_DEG
+    rules = {"low confidence": low, "off the rig": off, "unlike the first image": srank < LOW_SIMILARITY,
+             "confidence or rig": low | off, "flagged": d["v_flagged"][mask],
+             "RobustVGGT rejects": d["v_robust"][mask] < ROBUST_THRESHOLD}
+    out["rates"] = {k: {"corrupted": float(r[pos].mean()) if pos.any() else float("nan"), "other": float(r[~pos].mean())}
+                    for k, r in rules.items()}
     return out
 
 
@@ -276,22 +292,28 @@ def report(clip_files, out_dir: Path, header: dict) -> None:
         lines.append("")
     names = list(results["images"]["noise"]["auroc"])
     lines += ["## Finding the corrupted image", "",
-              "AUROC of each per-image score for the corrupted image against the clip's other images except the "
-              "first (never corrupted, and ordinary by construction to RobustVGGT and the rig check). Higher = less "
-              "trusted: the module's mean 90% bound, minus VGGT's mean confidence, minus RobustVGGT's feature score, the "
-              f"rotation error against the rig. Flagged: the module's flag (low confidence rank or more than "
-              f"{RIG_FLAG_DEG:g}° off the rig). RobustVGGT rejects: below its code's threshold ({ROBUST_THRESHOLD:g}) on "
-              "the min-max score.", "",
-              "| condition | " + " | ".join(names) + " | flagged, corrupted | flagged, other | other images off the rig | "
-              "RobustVGGT rejects, corrupted | RobustVGGT rejects, other |",
-              "|---|" + "---:|" * (len(names) + 5)]
+              "Each image is compared with the clip's other images except the first (never corrupted, and ordinary by "
+              "construction to RobustVGGT, the rig check and the similarity check). AUROC of each per-image score for "
+              "the corrupted image, higher = less trusted: the module's mean 90% bound, minus VGGT's mean confidence, "
+              "minus RobustVGGT's min-max feature score, the rotation error against the rig, minus the module's "
+              "similarity rank (the image's similarity to the first, ranked against its camera's calibration images).",
+              "", "| condition | " + " | ".join(names) + " |", "|---|" + "---:|" * len(names)]
     for cond in CONDITIONS:
         m = results["images"][cond]
-        row = " | ".join(f3(m["auroc"][n]) if not np.isnan(m["auroc"][n]) else "–" for n in names)
-        fc = pct(m["flagged_corrupted"]) if not np.isnan(m["flagged_corrupted"]) else "–"
-        rc = pct(m["robust_rejected_corrupted"]) if not np.isnan(m["robust_rejected_corrupted"]) else "–"
-        lines.append(f"| {cond} | {row} | {fc} | {pct(m['flagged_other'])} | {pct(m['off_rig_other'])} | {rc} | "
-                     f"{pct(m['robust_rejected_other'])} |")
+        lines.append(f"| {cond} | " + " | ".join(f3(m["auroc"][n]) if not np.isnan(m["auroc"][n]) else "–"
+                                                 for n in names) + " |")
+    rules = list(results["images"]["noise"]["rates"])
+    lines += ["", f"Share of the corrupted images / of the other images that each rule marks: the module's checks "
+              f"(less confident than {LOW_CONFIDENCE:.0%} of the calibration images, more than {RIG_FLAG_DEG:g}° off "
+              f"the rig, less like the first image than {LOW_SIMILARITY:.0%} of the camera's calibration images), the "
+              f"first two together (the flag before the similarity check), the module's flag (any of the three), and "
+              f"RobustVGGT's rejection (below its code's threshold, {ROBUST_THRESHOLD:g}, on the min-max score).", "",
+              "| condition | " + " | ".join(rules) + " |", "|---|" + "---:|" * len(rules)]
+    for cond in CONDITIONS:
+        r = results["images"][cond]["rates"]
+        cells = [(pct(r[k]["corrupted"]) if not np.isnan(r[k]["corrupted"]) else "–") + " / " + pct(r[k]["other"])
+                 for k in rules]
+        lines.append(f"| {cond} | " + " | ".join(cells) + " |")
     (out_dir / "report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"Wrote {out_dir / 'report.md'}")

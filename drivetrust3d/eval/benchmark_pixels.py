@@ -123,6 +123,23 @@ def view_scores(bench_dirs: Sequence[Path], frames: Sequence[dict]) -> Tuple[np.
     return np.array([r[0] for r in rows]), np.array([r[1] for r in rows])
 
 
+def view_similarity(similarity_dir: Path, bench_dirs: Sequence[Path], frames: Sequence[dict]) -> np.ndarray:
+    """Per frame (in the order given): last-layer feature similarity with the clip's first image,
+    from the <benchmark>.csv that scripts/robustvggt.py writes in similarity_dir; NaN for each
+    clip's first image, the reference."""
+    table, seen = {}, set()
+    for d in bench_dirs:
+        path = Path(similarity_dir) / f"{Path(d).name}.csv"
+        if not path.exists():
+            raise FileNotFoundError(f"{path} is missing; run scripts/robustvggt.py for this experiment first")
+        with open(path) as f:
+            for r in csv.DictReader(f):
+                first = r["clip_id"] not in seen  # rows follow the clip's image order
+                seen.add(r["clip_id"])
+                table[(r["clip_id"], r["step"], r["channel"])] = np.nan if first else float(r["cosine"])
+    return np.array([table[(f["clip_id"], str(f["step"]), f["channel"])] for f in frames])
+
+
 NEARER = 0.8  # a return at most this fraction of the pixel's depth counts as nearer
 
 

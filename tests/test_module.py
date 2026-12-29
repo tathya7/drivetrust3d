@@ -223,3 +223,71 @@ def test_a_module_with_a_head_needs_the_tokens_and_saves_the_head(tmp_path):
     back = TrustModule.load(tmp_path / "m.json")
     a, b = module.apply(out, K, CAMERAS, scale=1.3, tokens=tokens), back.apply(out, K, CAMERAS, scale=1.3, tokens=tokens)
     np.testing.assert_array_equal(a.bound, b.bound)
+
+
+def similar_tokens(odd_one=3, S=6, seed=4):
+    """(S, 1, 4, 8, 2048) tokens: every patch one shared direction plus noise, another direction in odd_one."""
+    rng = np.random.default_rng(seed)
+    direction = np.broadcast_to(rng.normal(size=2048), (S, 1, 4, 8, 2048)).copy()
+    direction[odd_one] = rng.normal(size=2048)
+    return (direction + 0.3 * rng.normal(size=(S, 1, 4, 8, 2048))).astype(np.float16)
+
+
+def with_similarity(cameras=CAMERAS):
+    from drivetrust3d.uncertainty.module import first_image_similarity, similarity_quantiles
+
+    module = fitted()
+    calibration = np.tile(np.linspace(0.3, 0.9, 100), len(cameras))  # every camera's calibration images
+    channels = np.repeat(cameras, 100)
+    calibration[::100] = np.nan  # each clip's first image is the reference and has none
+    module.similarity_quantiles = similarity_quantiles(calibration, channels)
+    return module, first_image_similarity
+
+
+def test_an_image_unlike_the_first_is_flagged_only_with_tokens():
+    module, similarity = with_similarity()
+    tokens = similar_tokens()
+    sim = similarity(tokens)
+    assert sim[3] < 0.3 < 0.9 < sim[[1, 2, 4, 5]].min()  # below / above every calibration image
+    out, K = clip(ring())
+    trust = module.apply(out, K, CAMERAS, scale=1.0, tokens=tokens)
+    assert np.isnan(trust.views.similarity[0]) and np.isnan(trust.views.similarity_rank[0])
+    np.testing.assert_allclose(trust.views.similarity[1:], sim[1:])
+    assert trust.views.similarity_rank[3] == 0.0 and (trust.views.similarity_rank[[1, 2, 4, 5]] == 1.0).all()
+    assert trust.views.flagged.tolist() == [False, False, False, True, False, False]
+    assert not module.apply(out, K, CAMERAS, scale=1.0, tokens=tokens, low_similarity=0.0).views.flagged.any()
+    without = module.apply(out, K, CAMERAS, scale=1.0)
+    assert np.isnan(without.views.similarity_rank).all() and not without.views.flagged.any()
+
+
+def test_a_camera_without_calibration_images_gets_no_similarity_rank(tmp_path):
+    module, _ = with_similarity(cameras=CAMERAS[:3])  # CAM_3 to CAM_5 never seen
+    out, K = clip(ring())
+    trust = module.apply(out, K, CAMERAS, scale=1.0, tokens=similar_tokens())
+    assert np.isnan(trust.views.similarity_rank[3:]).all() and not trust.views.flagged.any()
+    module.save(tmp_path / "m.json")
+    back = TrustModule.load(tmp_path / "m.json")
+    assert sorted(back.similarity_quantiles) == CAMERAS[:3]
+    for k in back.similarity_quantiles:
+        np.testing.assert_allclose(back.similarity_quantiles[k], module.similarity_quantiles[k])
+
+
+def test_similarity_quantiles_skip_references_and_small_cameras():
+    from drivetrust3d.uncertainty.module import MIN_SIMILARITY_IMAGES, RANKS, similarity_quantiles
+
+    sim = np.r_[np.nan, np.linspace(0, 1, MIN_SIMILARITY_IMAGES), np.linspace(0, 1, MIN_SIMILARITY_IMAGES - 1)]
+    channels = ["A"] * (MIN_SIMILARITY_IMAGES + 1) + ["B"] * (MIN_SIMILARITY_IMAGES - 1)
+    q = similarity_quantiles(sim, channels)
+    assert list(q) == ["A"] and len(q["A"]) == len(RANKS) and q["A"][0] == 0.0 and q["A"][-1] == 1.0
+
+
+def test_a_module_saved_before_the_similarity_check_loads_without_it(tmp_path):
+    import json
+
+    module = fitted()
+    module.save(tmp_path / "m.json")
+    record = json.loads((tmp_path / "m.json").read_text())
+    record["format"] = 2
+    del record["similarity_quantiles"]
+    (tmp_path / "old.json").write_text(json.dumps(record))
+    assert TrustModule.load(tmp_path / "old.json").similarity_quantiles == {}

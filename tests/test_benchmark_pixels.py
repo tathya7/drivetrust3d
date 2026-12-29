@@ -67,3 +67,19 @@ def test_focal_corrected_alignment_needs_focal_columns(tmp_path):
     write_run(tmp_path / "old", ["scene-a"], night=False)
     with pytest.raises(ValueError, match="focal"):
         load_benchmark_pixels(tmp_path / "old", "clip_scale_focal")
+
+
+def test_view_similarity_reads_robustvggts_csv_with_no_value_for_each_first_image(tmp_path):
+    from drivetrust3d.eval.benchmark_pixels import view_similarity
+
+    with open(tmp_path / "bench.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["clip_id", "step", "channel", "cosine", "score"])
+        for clip_id in ("c0", "c1"):
+            for k, channel in enumerate(("FRONT", "LEFT", "RIGHT")):
+                w.writerow([clip_id, 0, channel, 0.9 - 0.1 * k, 0.0])
+    frames = [{"clip_id": c, "step": "0", "channel": ch} for c in ("c1", "c0") for ch in ("RIGHT", "FRONT", "LEFT")]
+    got = view_similarity(tmp_path, [tmp_path / "bench"], frames)
+    np.testing.assert_allclose(got, [0.7, np.nan, 0.8, 0.7, np.nan, 0.8])
+    with pytest.raises(FileNotFoundError):
+        view_similarity(tmp_path, [tmp_path / "other"], frames)

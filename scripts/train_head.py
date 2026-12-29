@@ -37,7 +37,8 @@ fitted on every pixel here (the head never saw this rig).
 With --ship, one head (tokens, no camera) is trained for a module to ship: every scene, sorted
 by night and name, is dealt in turn to SHIP_ROLES (6 of 10 train, 1 stops, 3 calibrate), and the
 module (TrustModule: the head, the calibrator fitted on the calibration scenes, the view
-confidence of every image) is saved to --module. The report scores the validation scenes, which
+confidence and feature similarity of every image, from scripts/robustvggt.py's output) is saved
+to --module. The report scores the validation scenes, which
 no calibrator saw; the head chose its epoch on them, so its ranking there is slightly optimistic.
 The halves' evaluation above is the unbiased one.
 
@@ -78,6 +79,7 @@ from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     load_benchmark_pixels,
     slice_panels,
     view_scores,
+    view_similarity,
 )
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, LEVELS, auroc, interval_ece  # noqa: E402
 from drivetrust3d.uncertainty.calibrator import PixelCalibrator  # noqa: E402
@@ -103,6 +105,7 @@ SHIP_ROLES = ("validation", "train", "calibration", "train", "train",
               "calibration", "train", "train", "calibration", "train")  # --ship: dealt in turn to every scene
 EDGE_HALF = 4  # a LiDAR return >= 20% nearer within 4 px (a 9 x 9 window) marks a pixel near an edge
 DROPS = (0.2, 0.5)  # shares of the least trusted pixels dropped in the filtering check
+SIMILARITY_DIR = REPO_ROOT / "outputs" / "baselines" / "robustvggt"  # scripts/robustvggt.py's output
 
 
 def resolve(path) -> Path:
@@ -452,7 +455,9 @@ def main() -> None:
             module = TrustModule.fit(backbone_key(REPO_ROOT, args.config), xs.conf, xs.depth, xs.err, xs.camera,
                                      xs.camera_names, view_scores(bench_dirs, px.frames)[1],
                                      module_meta(args.config, data_label, len(scenes), "every scene here",
-                                                 f"{label} ({src})"), model, hmeta)
+                                                 f"{label} ({src})"), model, hmeta,
+                                     view_similarity(SIMILARITY_DIR, bench_dirs, px.frames),
+                                     [f["channel"] for f in px.frames])
             module.save(resolve(args.module))
             meta_extra["module"] = str(args.module)
             print(f"Wrote {args.module}: the head {label} and a calibrator fitted on all {n:,} pixels here", flush=True)
@@ -470,7 +475,8 @@ def main() -> None:
                                  xc.camera_names, view_scores(bench_dirs, px.frames)[1],
                                  module_meta(args.config, data_label, counts["calibration"],
                                              f"the {counts['calibration']} calibration scenes",
-                                             f"{SHIPPED}, trained on {counts['train']} scenes"), model, hmeta)
+                                             f"{SHIPPED}, trained on {counts['train']} scenes"), model, hmeta,
+                                 view_similarity(SIMILARITY_DIR, bench_dirs, px.frames), [f["channel"] for f in px.frames])
         module.save(resolve(args.module))
         save_head(out_dir / "heads" / "tokens_trained_on_all.pt", model, hmeta)
         module.calibrator.to_json(out_dir / "heads" / "tokens_trained_on_all_calibrator.json")

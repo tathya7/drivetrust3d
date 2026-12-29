@@ -9,8 +9,10 @@ applied to every cached clip of this half with TrustModule.apply: the clip's bac
 true intrinsics and rig from the dataset, and one scale per clip from the benchmark's LiDAR pixels
 (lidar_scale). At those pixels its 90% bound must equal eval_uncertainty.py's cross-fitted
 calibrator, its depth the clip_scale_focal alignment, and its per-image checks score_poses.py's
-poses.csv. It then prints the module's coverage, width and failure detection next to the
-evaluation's, and what its per-image flags catch, and writes the same to module_check.md next to
+poses.csv. For VGGT, once scripts/robustvggt.py has run, the module also gets the similarity
+check: each clip's cached tokens are passed, and each image's similarity must equal robustvggt.py's.
+It then prints the module's coverage, width and failure detection next to the evaluation's, and
+what its per-image flags catch, and writes the same to module_check.md next to
 the benchmark (a pooled folder for several configs).
 
 With --head-run (a scripts/train_head.py output folder), each half's module is the camera-free
@@ -45,14 +47,24 @@ from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     focal_factors,
     load_benchmark_pixels,
     view_scores,
+    view_similarity,
 )
 from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, auroc  # noqa: E402
 from drivetrust3d.uncertainty.calibrator import PixelCalibrator  # noqa: E402
 from drivetrust3d.uncertainty.head import load_head  # noqa: E402
 from drivetrust3d.uncertainty.intervals import Features, cross_fitted, frame_folds, scene_folds  # noqa: E402
-from drivetrust3d.uncertainty.module import LOW_CONFIDENCE, RANKS, RIG_FLAG_DEG, TrustModule, lidar_scale  # noqa: E402
+from drivetrust3d.uncertainty.module import (  # noqa: E402
+    LOW_CONFIDENCE,
+    LOW_SIMILARITY,
+    RANKS,
+    RIG_FLAG_DEG,
+    TrustModule,
+    lidar_scale,
+    similarity_quantiles,
+)
 
 HEAD = "head (tokens) + calibrator"  # train_head.py's name for the module with the shipped head
+SIMILARITY_DIR = REPO_ROOT / "outputs" / "baselines" / "robustvggt"  # scripts/robustvggt.py's output
 
 
 def resolve(path) -> Path:
@@ -77,6 +89,13 @@ def main() -> None:
     n_frames = len(px.frames)
 
     ref_rot, ref_conf = view_scores(bench_dirs, px.frames)
+    channels = [f["channel"] for f in px.frames]
+    ref_sim = None
+    if backbone == "vggt":
+        try:
+            ref_sim = view_similarity(SIMILARITY_DIR, bench_dirs, px.frames)
+        except FileNotFoundError as e:
+            print(f"No similarity check: {e}", flush=True)
     ref_factor = focal_factors(px.frames)
     modules = []
     scored = np.ones(len(px.frame_id), dtype=bool)  # the pixels checked
@@ -100,8 +119,10 @@ def main() -> None:
         for f in (0, 1):
             stem = run / "heads" / f"tokens_trained_on_half{1 - f}"
             head, head_meta = load_head(stem.with_suffix(".pt"))
+            similar = {} if ref_sim is None else similarity_quantiles(
+                ref_sim[frame_fold != f], [c for c, k in zip(channels, frame_fold) if k != f])
             modules.append(TrustModule(backbone, PixelCalibrator.from_json(f"{stem}_calibrator.json"),
-                                       np.quantile(ref_conf[frame_fold != f], RANKS), {}, head, head_meta))
+                                       np.quantile(ref_conf[frame_fold != f], RANKS), {}, head, head_meta, similar))
     else:
         print("Evaluation path: cross-fitted calibrator", flush=True)
         _, ref_bound = cross_fitted("calibrator", x, folds)
@@ -109,7 +130,9 @@ def main() -> None:
         for f in (0, 1):
             t = x.subset(folds != f)
             modules.append(TrustModule.fit(backbone, t.conf, t.depth, t.err, t.camera, t.camera_names,
-                                           ref_conf[frame_fold != f]))
+                                           ref_conf[frame_fold != f],
+                                           view_similarity=None if ref_sim is None else ref_sim[frame_fold != f],
+                                           view_channels=[c for c, k in zip(channels, frame_fold) if k != f]))
             del t
 
     u = np.concatenate([np.load(Path(d) / "pixels.npz")["u"] for d in bench_dirs]).astype(np.int64)
@@ -124,7 +147,8 @@ def main() -> None:
 
     got_bound = np.full(len(gt), np.nan, dtype=np.float32)
     got_depth = np.full(len(gt), np.nan, dtype=np.float32)
-    got_rot, got_conf, got_rank, got_factor = (np.full(n_frames, np.nan) for _ in range(4))
+    got_rot, got_conf, got_rank, got_factor, got_sim, got_srank = (np.full(n_frames, np.nan) for _ in range(6))
+    with_tokens = bool(run) or any(m.similarity_quantiles for m in modules)
     got_flag = np.zeros(n_frames, dtype=bool)
     done = 0
     for cfg in args.config:
@@ -146,7 +170,7 @@ def main() -> None:
             lidar = np.zeros(output.depth.shape, dtype=np.float32)
             lidar[image, v[a:b], u[a:b]] = gt[a:b]
             tokens = None
-            if run:
+            if with_tokens:
                 tokens, _ = load_tokens(tokens_path(resolve(exp["cache_root"]), "vggt", ds["name"], meta["scene"],
                                                     meta["clip_id"]))
             trust = modules[frame_fold[g[0]]].apply(output, K, meta["channels"], lidar_scale(output, K, lidar),
@@ -155,6 +179,7 @@ def main() -> None:
             got_depth[a:b] = trust.depth[image, v[a:b], u[a:b]]
             got_rot[g], got_conf[g], got_rank[g] = trust.views.rig_error, trust.views.confidence, trust.views.confidence_rank
             got_factor[g], got_flag[g] = trust.focal_factor, trust.views.flagged
+            got_sim[g], got_srank[g] = trust.views.similarity, trust.views.similarity_rank
             done += 1
             if done % 200 == 0:
                 print(f"[{done}] {meta['clip_id']}", flush=True)
@@ -178,7 +203,12 @@ def main() -> None:
               f"- rotation error against the rig: largest difference from poses.csv "
               f"{np.nanmax(np.abs(got_rot - ref_rot)):.2g}° (poses.csv rounds to 1e-4)",
               f"- view confidence: largest difference from poses.csv {np.nanmax(np.abs(got_conf - ref_conf)):.2g} "
-              "(rounded to 1e-6)", ""]
+              "(rounded to 1e-6)"]
+    if ref_sim is not None and np.isfinite(got_sim).any():
+        lines.append(f"- feature similarity: largest difference from robustvggt.py's "
+                     f"{np.nanmax(np.abs(got_sim - ref_sim)):.2g} (rounded to 1e-6); first images "
+                     f"{'the same' if np.array_equal(np.isnan(got_sim[scored_frames]), np.isnan(ref_sim[scored_frames])) else 'DIFFER'}")
+    lines.append("")
 
     err = x.err[scored]
     failed = err >= np.log(DELTA_THRESHOLD)
@@ -196,12 +226,15 @@ def main() -> None:
 
     night = np.array([f["night"] in ("True", True) for f in px.frames])
     low, off = got_rank < LOW_CONFIDENCE, got_rot > RIG_FLAG_DEG
+    unlike = np.nan_to_num(got_srank, nan=1.0) < LOW_SIMILARITY
     lines += ["", "## What the per-image flags catch", "",
               f"An image is flagged when it is less confident than {LOW_CONFIDENCE:.0%} of the calibration images, "
-              f"or when the backbone turns its camera more than {RIG_FLAG_DEG:g}° off the rig. Failed: share of "
-              f"LiDAR pixels off by a factor of {DELTA_THRESHOLD} or more.", "",
-              "| images | flagged | low confidence | off the rig | LiDAR pixels in flagged | failed, flagged | "
-              "failed, not flagged | failed, all |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
+              f"when the backbone turns its camera more than {RIG_FLAG_DEG:g}° off the rig, or (with the similarity "
+              f"check) when its features are less like the first image's than {LOW_SIMILARITY:.0%} of the same "
+              f"camera's calibration images. Failed: share of LiDAR pixels off by a factor of {DELTA_THRESHOLD} or "
+              f"more. Similarity check: {'on' if np.isfinite(got_srank).any() else 'off'}.", "",
+              "| images | flagged | low confidence | off the rig | unlike the first image | LiDAR pixels in flagged | "
+              "failed, flagged | failed, not flagged | failed, all |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     failed = np.zeros(len(scored), dtype=bool)
     failed[scored] = x.err[scored] >= np.log(DELTA_THRESHOLD)
     for name, m in (("all", scored_frames), ("day", ~night & scored_frames), ("night", night & scored_frames)):
@@ -215,7 +248,7 @@ def main() -> None:
             return f"{failed[mask].mean():.1%}" if mask.any() else "–"
 
         lines.append(f"| {name} ({m.sum()}) | {got_flag[m].mean():.1%} | {low[m].mean():.1%} | {off[m].mean():.1%} | "
-                     f"{fl.sum() / pm.sum():.1%} | {rate(fl)} | {rate(kept)} | {rate(pm)} |")
+                     f"{unlike[m].mean():.1%} | {fl.sum() / pm.sum():.1%} | {rate(fl)} | {rate(kept)} | {rate(pm)} |")
 
     md = "\n".join(lines) + "\n"
     out_dir = run or bench

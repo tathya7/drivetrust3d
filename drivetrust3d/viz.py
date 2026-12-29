@@ -39,12 +39,15 @@ def camera_label(channel: str) -> str:
     return channel.removeprefix("CAM_").replace("_", " ").lower().capitalize()
 
 
-def flag_reason(views, i: int, rig_deg: float, low_confidence: float) -> str:
+def flag_reason(views, i: int, rig_deg: float, low_confidence: float, low_similarity: float = 0.1) -> str:
     reasons = []
     if np.isfinite(views.rig_error[i]) and views.rig_error[i] > rig_deg:
         reasons.append(f"{views.rig_error[i]:.0f}° off the rig")
     if views.confidence_rank[i] < low_confidence:
         reasons.append("low confidence")
+    rank = getattr(views, "similarity_rank", None)
+    if rank is not None and np.isfinite(rank[i]) and rank[i] < low_similarity:
+        reasons.append("unlike the first image")
     return ", ".join(reasons)
 
 
@@ -58,7 +61,7 @@ def positions(channels: Sequence[str]):
 
 def trust_figure(images: np.ndarray, trust, lidar: Optional[np.ndarray] = None, title: str = "",
                  subtitle: str = "", notes: Optional[dict] = None, rig_deg: float = 30.0,
-                 low_confidence: float = 0.1):
+                 low_confidence: float = 0.1, low_similarity: float = 0.1):
     """notes: {image index: text} added after a camera's name, e.g. what was done to the image."""
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap, LogNorm
@@ -107,7 +110,7 @@ def trust_figure(images: np.ndarray, trust, lidar: Optional[np.ndarray] = None, 
         if notes and i in notes:
             label += f" ({notes[i]})"
         if trust.views.flagged[i]:
-            label += "\n⚠ flagged: " + flag_reason(trust.views, i, rig_deg, low_confidence)
+            label += "\n⚠ flagged: " + flag_reason(trust.views, i, rig_deg, low_confidence, low_similarity)
             for spine in ax_img.spines.values():
                 spine.set_color(CRITICAL)
                 spine.set_linewidth(2.5)

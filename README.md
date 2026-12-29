@@ -120,20 +120,25 @@ trust = module.apply(output, K, channels, scale, cam_to_rig=extrinsics, steps=st
 It returns focal-corrected depth in metres with a 90% interval per pixel. Per image it returns the
 lens check, the rig check, the mean confidence ranked against the calibration images, and a flag.
 An image is flagged when it is less confident than 10% of the calibration images, or turned more
-than 30° off the rig. `scripts/check_module.py` fits the module on half the scenes and applies it
-to every cached clip of the other half, then the other way round. All 141M LiDAR pixels of the four
-benchmarks get the same 90% bound as the evaluation above, and the per-image checks match
-`score_poses.py`. Failure rate of the LiDAR pixels in flagged images and in the rest:
+than 30° off the rig. Given VGGT's tokens (`tokens=`, as for the error head), a third check flags
+an image whose last-layer features are less like the first image's than those of 10% of the same
+camera's calibration images; point 8 shows what it is for. `scripts/check_module.py` fits the
+module on half the scenes and applies it to every cached clip of the other half, then the other way
+round. All 141M LiDAR pixels of the four benchmarks get the same 90% bound as the evaluation above,
+and the per-image checks match `score_poses.py` and `robustvggt.py`. Failure rate of the LiDAR
+pixels in flagged images and in the rest (VGGT with all three checks, Pi3X with the first two):
 
 | | images flagged | failed, flagged | failed, the rest | failed, all |
 |---|---:|---:|---:|---:|
-| VGGT, nuScenes | 19.5% (night 35.4%) | 43.0% | 23.7% | 27.8% |
-| VGGT, Waymo | 11.8% (night 28.0%) | 34.1% | 10.1% | 12.9% |
+| VGGT, nuScenes | 22.4% (night 40.4%) | 42.0% | 23.3% | 27.8% |
+| VGGT, Waymo | 17.0% (night 33.7%) | 28.0% | 9.8% | 12.9% |
 | Pi3X, nuScenes | 10.8% (night 18.2%) | 34.1% | 19.8% | 21.3% |
 | Pi3X, Waymo | 12.0% (night 14.2%) | 11.0% | 8.8% | 9.0% |
 
-For VGGT the flags pick out the night images it misreads. Dropping them leaves 23.7% failed on
-nuScenes, close to dropping 20% of pixels by the calibrator (22.6%). For Pi3X, flagged images are
+For VGGT the flags pick out the night images it misreads. Dropping them leaves 23.3% failed on
+nuScenes, close to dropping 20% of pixels by the calibrator (22.6%). The similarity check adds
+flags (nuScenes 19.5% of images flagged without it, Waymo 11.8%) on images that fail more often
+than the rest, though less often than those the other two checks flag. For Pi3X, flagged images are
 worse only at night. By day they are better than the rest (nuScenes 7.9% against 11.8%, Waymo
 4.5% against 5.9%). A fixed share of least-confident images is the wrong rule for Pi3X.
 
@@ -272,46 +277,53 @@ head (three runs below):
   than 30° off the rig (point 4). At night on nuScenes it ranks them with AUROC 0.87, against 0.71
   for VGGT's confidence (Waymo, night: 0.94 against 0.91). The module's rig check finds those
   images exactly when the rig's extrinsics are known; without them, this score would be the better
-  flag.
+  flag. Its raw similarity, ranked per camera, is now one of the module's checks (point 8).
 
-**8. When one camera fails, the module widens its intervals for faults VGGT can see, but not for a
-sharp image of the wrong place.** `scripts/stress_test.py` corrupts one camera image in each of 68
-clips, two from each of 34 nuScenes scenes (every fifth scene, half at night), in five ways
-(`drivetrust3d/corrupt/`): Gaussian noise and blur at ImageNet-C's middle severity, a black frame,
-an outlier view (the same camera's image from another scene of the same light), or the image left
-out. The first image, where VGGT sets the world frame, is never corrupted. VGGT runs again on each
-clip, and modules fitted on the other half of the scenes score it; rerun clean, the clips
-reproduce the cached depth exactly. On the corrupted image (the head is the error head with its
-calibrator; flagged by the module's image flag):
+**8. When one camera fails, the module widens its intervals for faults VGGT can see. A sharp image
+of the wrong place keeps narrow intervals, and a check of its features against the first image's
+flags it.** `scripts/stress_test.py` corrupts one camera image in each of 68 clips, two from each
+of 34 nuScenes scenes (every fifth scene, half at night), in five ways (`drivetrust3d/corrupt/`):
+Gaussian noise and blur at ImageNet-C's middle severity, a black frame, an outlier view (the same
+camera's image from another scene of the same light), or the image left out. The first image,
+where VGGT sets the world frame, is never corrupted. VGGT runs again on each clip, and modules
+fitted on the other half of the scenes score it; rerun clean, the clips reproduce the cached depth
+exactly. On the corrupted image (the head is the error head with its calibrator; flagged by
+confidence or the rig check alone, and with the similarity check below):
 
-| fault | failed | coverage, head | coverage, calibrator | log width, head | flagged |
-|---|---:|---:|---:|---:|---:|
-| none (the same image, clean) | 27.2% | 90.1% | 90.8% | 0.457 | 23.5% |
-| noise | 41.8% | 84.3% | 85.6% | 0.546 | 48.5% |
-| blur | 53.7% | 78.8% | 72.7% | 0.773 | 64.7% |
-| black frame | 99.3% | 4.7% | 2.9% | 1.506 | 100% |
-| outlier view | 63.7% | 55.7% | 64.5% | 0.504 | 75.0% |
+| fault | failed | coverage, head | coverage, calibrator | log width, head | flagged, confidence or rig | flagged, with similarity |
+|---|---:|---:|---:|---:|---:|---:|
+| none (the same image, clean) | 27.2% | 90.1% | 90.8% | 0.457 | 23.5% | 29.4% |
+| noise | 41.8% | 84.3% | 85.6% | 0.546 | 48.5% | 55.9% |
+| blur | 53.7% | 78.8% | 72.7% | 0.773 | 64.7% | 73.5% |
+| black frame | 99.3% | 4.7% | 2.9% | 1.506 | 100% | 100% |
+| outlier view | 63.7% | 55.7% | 64.5% | 0.504 | 75.0% | 95.6% |
 
 - **Noise and blur** lower VGGT's confidence, and the head widens its intervals (a typical
   interval of ×1.58 becomes ×1.73 and ×2.17), though by less than the error grows: coverage falls
   to 84% and 79%. Under blur the head keeps more coverage than the calibrator alone (79% against
-  73%). The flag marks half the noisy images and two thirds of the blurred ones, against 26–28% of
-  the clips' other images (23% when clean: the rear cameras VGGT turns at night, point 4, and the
-  least confident images).
+  73%). The flag marks 56% of the noisy images and 74% of the blurred ones, against 30–31% of the
+  clips' other images.
 - **A black frame** is flagged every time. Its depth is all wrong (99% of LiDAR pixels fail) and
   no interval covers it, but a stack that heeds the flag does not use it.
-- **An outlier view** is the module's blind spot. VGGT is about as confident on the wrong image as
-  on the right one, and so is the head: its intervals barely widen (×1.66), 64% of the depth
-  fails, and the intervals hold 56% of it. Ranked against the clip's other images (the first
-  left out), the module's mean bound finds the outlier at chance (AUROC 0.50). The flag catches
-  three in four, mostly because VGGT places them off the rig (rig error, AUROC 0.80); the rest go
-  unmarked. RobustVGGT's feature score finds them best by far (AUROC 0.97). As its code applies
-  it (min-max across the clip, threshold 0.4), it would also reject half the clean images (51%),
-  so it is not a flag as it stands.
+- **An outlier view** gets past the intervals. VGGT is about as confident on the wrong image as on
+  the right one, and so is the head: its intervals barely widen (×1.66), 64% of the depth fails,
+  and the intervals hold 56% of it. Ranked against the clip's other images (the first left out),
+  the module's mean bound finds the outlier at chance (AUROC 0.50). VGGT places three in four off
+  the rig, where the rig check catches them (AUROC 0.80); the rest keep narrow intervals and,
+  before this check, went unflagged. RobustVGGT's feature score finds them best (AUROC 0.97), but as
+  its code applies it (min-max across the clip, threshold 0.4) it would also reject half the clean
+  images (51%). So the module now uses the same score differently: each image's raw feature
+  similarity with the first image, ranked against the same camera's calibration images (a back
+  camera is typically far less like the front one than a side camera is), and flagged below 10%,
+  the share of the confidence check. It finds the outliers with AUROC 0.96 and, with the other
+  checks, flags 96% of them, while flagging 29% of the other images in those clips (28% before). It
+  reads the tokens the head already reads, so it costs no extra pass.
 - **The other cameras** change little when one image is corrupted or left out. 28.3% of their
   LiDAR pixels fail when clean and 28.7% with one camera dropped (the head's coverage 88.4% both),
   so the module runs on a clip missing a camera. A black frame disturbs them most (34.4% fail);
   there the head's intervals hold 85.7% of their depth and the calibrator's 90.5%.
+- **The cost** of the similarity check is more flags on clean images: here 29% of them, against
+  23% with confidence and the rig alone (over all scenes, point 5).
 
 `scripts/stress_test.py --figures CLIP_ID ...` draws a clip under each fault
 (`drivetrust3d/viz.py`): each camera's image above the module's 90% interval, the LiDAR returns
@@ -328,7 +340,9 @@ where the depth is off by 1.25× or more, and each flagged image with its reason
   scale from another source has other errors, which the intervals were not fitted on.
 - Intervals are fitted on LiDAR pixels between 1 and 80 m. Sky and farther surfaces get intervals
   that nothing has checked.
-- The flag thresholds (10% least confident, 30° off the rig) were set by hand, not tuned.
+- The flag thresholds (10% least confident, 30° off the rig, 10% least like the first image) were
+  set by hand, not tuned. The similarity share copies the confidence one and was fixed before the
+  stress test was rerun with it.
 - The error head is trained for VGGT only; Pi3X exposes no tokens here yet. Three training runs
   of the half-trained head and of Trust3R show how much training alone moves them: up to 0.003
   AUROC overall, up to 0.02 on moving objects. The shipped head, the learning curve's heads and
@@ -338,8 +352,9 @@ where the depth is off by 1.25× or more, and each flagged image with its reason
 - The baselines are adaptations: Trust3R without its depth correction and with this repository's
   training protocol, ReVar3R on a fifth of the scenes, and RobustVGGT without its attention score.
 - The stress tests corrupt one camera at a time, at one severity, in 68 nuScenes clips; faults in
-  several cameras at once, and Waymo, are untested. A quarter of the outlier views, those VGGT
-  keeps on the rig, get narrow intervals and no flag.
+  several cameras at once, and Waymo, are untested. An outlier view keeps narrow intervals; 4% of
+  them also escape the flag. The similarity check compares each image with the first, and a fault
+  in the first image itself is untested (the stress test never corrupts it).
 
 ## v0.1 findings
 
@@ -604,8 +619,9 @@ python scripts/downstream.py --config configs/experiments/vggt_waymo_val.yaml
 ```
 
 The module is fitted once per backbone and rig into one JSON file, and checked against the
-evaluation by applying it, fitted on half the scenes, to every cached clip of the other half
-(about 2–3 minutes and 6–7 GB of memory per benchmark):
+evaluation by applying it, fitted on half the scenes, to every cached clip of the other half (about
+2–3 minutes and 6–7 GB of memory per benchmark). VGGT's similarity check needs its tokens, cached
+below; until then its modules are fitted without it:
 
 ```bash
 python scripts/fit_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --out outputs/models/vggt_nuscenes.json
@@ -617,12 +633,21 @@ python scripts/check_module.py --config configs/experiments/vggt_waymo_val.yaml
 The error head needs VGGT's tokens for every cached clip (about 5 s per clip on an M-series Mac;
 24 GB for the 170 nuScenes scenes, 7 GB for Waymo). The training script reads them from disk a few
 clips at a time: the halves' evaluation of three heads takes about 21 minutes at 9.4 GB of memory,
-the shipped head 14 minutes.
+the shipped head 14 minutes. Each image's feature similarity with the first (`robustvggt.py`)
+comes from the same tokens. With it the VGGT modules get the similarity check, so they are fitted
+and checked again, now reading the tokens (each check about 3 minutes):
 
 ```bash
 python scripts/cache_tokens.py --config configs/experiments/vggt_nuscenes_trainval01.yaml
 python scripts/cache_tokens.py --config configs/experiments/vggt_nuscenes_trainval10.yaml
 python scripts/cache_tokens.py --config configs/experiments/vggt_waymo_val.yaml
+python scripts/robustvggt.py --config configs/experiments/vggt_nuscenes_trainval01.yaml
+python scripts/robustvggt.py --config configs/experiments/vggt_nuscenes_trainval10.yaml
+python scripts/robustvggt.py --config configs/experiments/vggt_waymo_val.yaml
+python scripts/fit_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --out outputs/models/vggt_nuscenes.json
+python scripts/fit_module.py --config configs/experiments/vggt_waymo_val.yaml --out outputs/models/vggt_waymo.json
+python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml
+python scripts/check_module.py --config configs/experiments/vggt_waymo_val.yaml
 python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --out outputs/head/vggt_nuscenes
 python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --out outputs/head/vggt_waymo
 python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes --out outputs/head/vggt_nuscenes_to_waymo
@@ -645,7 +670,7 @@ python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainv
 ```
 
 The baselines. Trust3R trains like the error head (about 17 minutes); ReVar3R reruns VGGT 8
-times per clip (about 3.5 hours for its 44 scenes); RobustVGGT reads the cached tokens:
+times per clip (about 3.5 hours for its 44 scenes); RobustVGGT's scores were written above:
 
 ```bash
 python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --variants "evidential (Trust3R)" --out outputs/head/trust3r_nuscenes
@@ -653,9 +678,6 @@ python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --
 python scripts/revar3r.py --config configs/experiments/vggt_nuscenes_trainval01.yaml --every 5
 python scripts/revar3r.py --config configs/experiments/vggt_nuscenes_trainval10.yaml --every 5
 python scripts/revar3r.py --config configs/experiments/vggt_waymo_val.yaml --every 5
-python scripts/robustvggt.py --config configs/experiments/vggt_nuscenes_trainval01.yaml
-python scripts/robustvggt.py --config configs/experiments/vggt_nuscenes_trainval10.yaml
-python scripts/robustvggt.py --config configs/experiments/vggt_waymo_val.yaml
 python scripts/compare_baselines.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --predictions outputs/head/vggt_nuscenes/predictions.npz outputs/head/trust3r_nuscenes/predictions.npz --out outputs/baselines/vggt_nuscenes
 python scripts/compare_baselines.py --config configs/experiments/vggt_waymo_val.yaml --predictions outputs/head/vggt_nuscenes_to_waymo/predictions.npz outputs/head/vggt_nuscenes_ship_to_waymo/predictions.npz outputs/head/trust3r_nuscenes_to_waymo/predictions.npz --out outputs/baselines/vggt_waymo
 python scripts/compare_paired.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --pair outputs/head/vggt_nuscenes/predictions.npz "head (tokens) + calibrator" outputs/head/trust3r_nuscenes/predictions.npz "head (evidential (Trust3R)) + calibrator" --out outputs/baselines/vggt_nuscenes

@@ -35,6 +35,9 @@ def test_flag_reasons():
     assert flag_reason(views, 3, 30, 0.1) == "174° off the rig, low confidence"
     assert flag_reason(views, 1, 30, 0.1) == "low confidence"
     assert flag_reason(views, 4, 30, 0.1) == "45° off the rig"
+    views.similarity_rank = np.array([np.nan, 0.5, 0.05, 0.5, 0.5, 0.02])
+    assert flag_reason(views, 5, 30, 0.1) == "unlike the first image"
+    assert flag_reason(views, 1, 30, 0.1) == "low confidence"
 
 
 @pytest.mark.parametrize("channels", [NUSCENES, NUSCENES[:3] + NUSCENES[4:]])
