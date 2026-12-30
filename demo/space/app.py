@@ -88,7 +88,9 @@ def shrink(img: Image.Image) -> np.ndarray:
     return np.asarray(img)
 
 
-@spaces.GPU(duration=60)
+# ZeroGPU starts a call only if the visitor's daily allowance holds this much, while charging the
+# seconds used (a few): a short reservation lets anonymous visitors (2 minutes a day) run it often.
+@spaces.GPU(duration=30)
 def analyse(images: list, channels: list):
     return run_clip(backbone, module, images, channels)
 

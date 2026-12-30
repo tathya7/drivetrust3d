@@ -10,7 +10,8 @@ a plug-in uncertainty module that tells a driving stack which pixels, poses and 
 > branch: a focal-length correction, a per-rig pixel calibrator, a camera pose check, a
 > downstream test, an error head on VGGT's own features, one entry point that applies them to a
 > clip, a comparison with three published uncertainty methods, stress tests with one camera
-> corrupted, and a `drivetrust3d` command that runs it on a clip, so far.
+> corrupted, and a `drivetrust3d` command that runs it on a clip, so far. Try it in the browser:
+> [huggingface.co/spaces/tathyab/drivetrust3d](https://huggingface.co/spaces/tathyab/drivetrust3d).
 
 ## v0.2 so far: the uncertainty module
 
@@ -870,7 +871,8 @@ extraction on Kaggle's free T4.
 
 ## Running the module on a clip
 
-The `drivetrust3d` command runs VGGT and the module on one moment of a camera rig. It needs the
+The [demo](https://huggingface.co/spaces/tathyab/drivetrust3d) shows nuScenes examples and runs
+your own images on a GPU, with nothing to install (`demo/space/`). The `drivetrust3d` command runs VGGT and the module on one moment of a camera rig. It needs the
 VGGT install above and a module file. The nuScenes module is on the Hugging Face Hub
 ([tathyab/drivetrust3d](https://huggingface.co/tathyab/drivetrust3d)), and `--module hf:...`
 downloads it; a module you fitted with the v0.2 steps under Reproduce works the same from its
