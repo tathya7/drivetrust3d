@@ -50,12 +50,14 @@ def preprocess(images: Sequence[ImageLike]):
 class VGGTBackbone:
     name = "vggt"
 
-    def __init__(self, checkpoint: str = DEFAULT_CHECKPOINT, device: str = "auto"):
+    def __init__(self, checkpoint: str = DEFAULT_CHECKPOINT, device: str = "auto", dtype=None):
+        """dtype: the autocast dtype; None picks it from the device, which queries a CUDA GPU (pass
+        it where CUDA must not start before the first call, as on Hugging Face's ZeroGPU)."""
         from vggt.models.vggt import VGGT
 
         self.checkpoint = checkpoint
         self.device = pick_device(device)
-        self.dtype = pick_dtype(self.device)
+        self.dtype = pick_dtype(self.device) if dtype is None else dtype
         # Only the depth, point and camera heads are used; dropping the track head saves memory.
         model = VGGT.from_pretrained(checkpoint, enable_track=False)
         self.model = model.to(self.device).eval()

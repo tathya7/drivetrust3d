@@ -4,7 +4,7 @@
 
 writes one trust figure per preset and presets.json to outputs/space/presets (git-ignored: the
 figures hold nuScenes images, which never go in this repository; they go to the Space only, under
-CC BY-NC-SA 4.0 with credit). Two presets break one camera: a black frame, and the same camera's
+CC BY-NC-SA 4.0 with credit, as presets/). Two presets break one camera: a black frame, and the same camera's
 image from another scene, as in scripts/stress_test.py.
 """
 

@@ -31,8 +31,6 @@ vggt = [
     "huggingface_hub",
     "vggt @ git+https://github.com/facebookresearch/vggt@a288dd0f14786c93483e45524328726ab7b1b4ce",
 ]
-# The demo's RunPod worker (python -m drivetrust3d.serve); needs vggt too.
-serve = ["runpod>=1.7"]
 # pi3 (Pi3 and Pi3X), pinned like vggt. Uses π3's pure-PyTorch RoPE; no CUDA build needed.
 pi3 = [
     "torch>=2.3",
