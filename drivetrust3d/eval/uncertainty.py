@@ -100,6 +100,22 @@ def auroc(score: np.ndarray, positive: np.ndarray) -> float:
     return float((rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
+def auroc_of_cells(cell_score: np.ndarray, cell: np.ndarray, positive: np.ndarray) -> float:
+    """auroc(cell_score[cell], positive), for a score that takes one value per cell (a calibrator's
+    bound), without sorting every pixel: positives and negatives are counted per distinct value."""
+    positive = np.asarray(positive, dtype=bool)
+    pixels = np.bincount(cell, minlength=len(cell_score))
+    pos = np.bincount(cell[positive], minlength=len(cell_score))
+    _, inverse = np.unique(cell_score, return_inverse=True)
+    pos_v = np.bincount(inverse, weights=pos)
+    neg_v = np.bincount(inverse, weights=pixels - pos)
+    n_pos, n_neg = pos_v.sum(), neg_v.sum()
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    neg_below = np.cumsum(neg_v) - neg_v
+    return float((pos_v * (neg_below + 0.5 * neg_v)).sum() / (n_pos * n_neg))
+
+
 def confidence_bin_edges(conf: np.ndarray, n_bins: int) -> np.ndarray:
     """Interior edges of equal-count bins; a tied value stays in one bin, so there may be fewer."""
     edges = np.unique(np.quantile(conf, np.linspace(0, 1, n_bins + 1)))

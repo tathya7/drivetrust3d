@@ -6,10 +6,15 @@ Each method maps a pixel to error quantiles at LEVELS (|log(pred / gt)|):
   calibrator   confidence bin x predicted depth band x camera (calibrator.py)
 
 cross_fitted fits on half the scenes and scores the other half, then the other way round;
-transferred fits on another benchmark (another rig) and scores this one.
+transferred fits on another benchmark (another rig) and scores this one; fitted_on_scenes fits on
+only k of the other half's scenes, for how much LiDAR a new rig needs. Rescaled keeps another
+rig's fitted method and only scales each level's bounds to this rig.
 """
 
 from __future__ import annotations
+
+import itertools
+import math
 
 import numpy as np
 
@@ -59,11 +64,39 @@ class Calibrator:
         self.model = PixelCalibrator.fit(x.conf, x.depth, x.err, LEVELS, camera=x.camera,
                                          camera_names=x.camera_names, n_conf_bins=N_CALIBRATION_BINS)
 
+    @classmethod
+    def of(cls, model: PixelCalibrator) -> "Calibrator":
+        """A calibrator fitted elsewhere (e.g. on another rig), behind the same interface."""
+        out = object.__new__(cls)
+        out.model = model
+        return out
+
     def table(self) -> np.ndarray:
         return self.model.table()
 
     def index(self, x: Features) -> np.ndarray:
         return self.model.index(x.conf, x.depth, x.camera, x.camera_names)
+
+
+class Rescaled:
+    """A method fitted on another rig, kept as it is, with each level's bounds scaled by one factor
+    so that they cover that level's share of this rig's pixels x: len(LEVELS) numbers fitted here
+    (split-conformal recalibration, one level at a time), however few pixels there are. Bounds are
+    kept non-decreasing across levels."""
+
+    MIN_BOUND = 1e-6
+
+    def __init__(self, base, x: Features):
+        self.base = base
+        rows, table = base.index(x), base.table()
+        self.factors = np.array([np.quantile(x.err / np.maximum(table[rows, j], self.MIN_BOUND), level)
+                                 for j, level in enumerate(LEVELS)])
+
+    def table(self) -> np.ndarray:
+        return np.maximum.accumulate(self.base.table() * self.factors, axis=1)
+
+    def index(self, x: Features) -> np.ndarray:
+        return self.base.index(x)
 
 
 def fit_method(name: str, x: Features):
@@ -105,6 +138,39 @@ def cross_fitted(name: str, x: Features, folds: np.ndarray):
         test = x.subset(held_out)
         first[held_out], bound90[held_out] = first_covering(model.table(), model.index(test), test.err)
     return first, bound90
+
+
+def scene_subsets(scenes, k: int, draws: int, rng: np.random.Generator) -> list:
+    """k-subsets of scenes (sorted tuples): all of them when there are at most draws, else draws
+    distinct ones at random. k at or above len(scenes) gives the one subset of every scene."""
+    scenes = sorted(scenes)
+    k = min(k, len(scenes))
+    if math.comb(len(scenes), k) <= draws:
+        return list(itertools.combinations(scenes, k))
+    picked = set()
+    while len(picked) < draws:
+        picked.add(tuple(sorted(rng.choice(len(scenes), k, replace=False).tolist())))
+    return [tuple(scenes[i] for i in c) for c in sorted(picked)]
+
+
+def fitted_on_scenes(fit, x: Features, scene: np.ndarray, folds: np.ndarray, ks, draws: int, seed: int = 0):
+    """How much LiDAR a new rig needs: for each half and each k, fit (a function of Features
+    returning a method with table() and index()) on k of the other half's scenes and score the
+    half, as cross_fitted does with all of them. scene: a scene id per pixel. Each k takes the
+    k-subsets of scene_subsets (fixed seed). Yields (half, k, the scenes used, their pixel mask,
+    the method, and on the half's pixels its index rows, first covering level and 90% bound)."""
+    rng = np.random.default_rng(seed)
+    for f in (0, 1):
+        held_out = folds == f
+        test = x.subset(held_out)
+        others = np.unique(scene[~held_out])
+        for k in ks:
+            for subset in scene_subsets(others, k, draws, rng):
+                used = ~held_out & np.isin(scene, subset)
+                model = fit(x.subset(used))
+                rows = model.index(test)
+                first, bound = first_covering(model.table(), rows, test.err)
+                yield f, len(subset), subset, used, model, rows, first, bound
 
 
 def transferred(name: str, x: Features, calibration: Features):

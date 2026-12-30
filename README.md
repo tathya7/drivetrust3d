@@ -186,6 +186,31 @@ Waymo's own segments (0.832; 15 training segments per half). The head without to
 carry over (0.788, below Waymo's calibrator). So the module has one head per backbone and one
 calibrator per rig. On Waymo the gain is small: VGGT's confidence already ranks well there (0.81).
 
+**How much LiDAR a new rig needs:** `train_head.py --budget` fits the Waymo calibrator on only k of
+the other half's segments (every single segment, and 25 random draws of 2, 5 and 10), each fit
+scored on the held-out half, for both nuScenes heads. Two ways to use those segments: refit the
+calibrator from scratch, or keep the head's nuScenes calibrator and rescale it, with one factor per
+interval level (nine numbers) fitted so that each level covers its share of the new segments.
+- **Rescaling needs little LiDAR.** With one segment (8 LiDAR sweeps), the intervals hold 88.5%
+  on average and keep the head's ranking (AUROC 0.834), against 95.7–96.4% with nothing fitted.
+  With 10 segments (80 sweeps, about 3 minutes of driving) they hold 89.7%, and the worst of 100
+  fits holds 84.5%.
+- **Refitting from scratch needs more.** With one segment the refitted calibrator holds 83.8% and
+  ranks worse (AUROC 0.790); with 10, 88.2% and as well (0.835). Only with all 25 segments does it
+  rank clearly better than the rescaled one (0.842 against 0.834), at 89.2% against 90.0%.
+- **Which segment matters.** With one segment, 10% of fits hold less than 82.9% and the worst
+  66.6%. Coverage follows how hard the calibration segment is (correlation 0.69 with its own 90%
+  error): the worst segment is one where VGGT is unusually accurate (2.1% of pixels failed, against
+  12.9% overall), and it teaches too small a factor.
+- **Night stays under-covered** by 2–4 points with either method (rescaled with 10 segments: 87.7%
+  at night, 90.9% by day): one factor per level cannot learn that night is worse on this rig.
+
+So the calibrator does not have to be refitted on a new rig: rescaled on about 10 segments of its
+LiDAR, it holds close to 90% and keeps the ranking the head brought. A rig with a different
+camera layout than nuScenes and Waymo is untested.
+
+![Coverage and AUROC of the nuScenes error head on held-out Waymo segments against the number of Waymo segments whose LiDAR fitted the calibrator, for its nuScenes calibrator rescaled, a calibrator refitted, and VGGT's confidence with a calibrator refitted](docs/figures/lidar_budget.png)
+
 **More data:** trained on 1/8, 1/4 and 1/2 of their training scenes (two disjoint subsets each),
 the nuScenes heads reach AUROC 0.807, 0.811, 0.821 and, with all 51 scenes, 0.830: about +0.01
 per doubling. Most of the gain over the calibrator is there with 7 scenes.
@@ -334,7 +359,9 @@ where the depth is off by 1.25× or more, and each flagged image with its reason
 
 ### Limitations of the module
 
-- The calibrator needs LiDAR from each rig to be fitted; across rigs it does not hold.
+- The calibrator does not hold across rigs as it is. Rescaled on about 10 segments of a new
+  rig's LiDAR it holds close to 90% on Waymo, though 2–4 points under at night (point 6); other
+  rigs are untested, and the module has no command for the rescaling yet.
 - The downstream test scores the depth a stack keeps; it does not measure what dropping pixels
   does to planning.
 - The pose check covers one moment per clip. Whether the night orientation errors also corrupt
@@ -655,6 +682,13 @@ python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval
 python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --out outputs/head/vggt_waymo
 python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes --out outputs/head/vggt_nuscenes_to_waymo
 python scripts/check_module.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --head-run outputs/head/vggt_nuscenes
+```
+
+How much LiDAR a new rig needs (about 70 minutes on a Mac: 1,010 calibrator fits), and its figure:
+
+```bash
+python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes --budget 1 2 5 10 25 --no-predictions --out outputs/head/lidar_budget_waymo
+python scripts/plot_budget.py --results outputs/head/lidar_budget_waymo/results.json
 ```
 
 The learning curve trains on one of k disjoint subsets of each half's training scenes (shares 0.5,

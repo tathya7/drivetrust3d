@@ -7,6 +7,7 @@ from drivetrust3d.eval.uncertainty import (
     LEVELS,
     BinnedQuantiles,
     auroc,
+    auroc_of_cells,
     coverage,
     interval_ece,
     log_ratio_error,
@@ -55,6 +56,15 @@ def test_auroc_matches_pair_counting_with_ties():
         wins += 1.0 if score[i] > score[j] else 0.5 if score[i] == score[j] else 0.0
     assert auroc(score, pos) == pytest.approx(wins / (pos.sum() * (~pos).sum()))
     assert np.isnan(auroc(score, np.ones(7, dtype=bool)))
+
+
+def test_auroc_of_cells_is_auroc_of_the_cells_scores():
+    rng = np.random.default_rng(3)
+    cell_score = np.round(rng.uniform(0, 1, 40), 1)  # ties between cells
+    cell = rng.integers(0, 40, 5_000)
+    pos = rng.uniform(0, 1, 5_000) < cell_score[cell]
+    assert auroc_of_cells(cell_score, cell, pos) == pytest.approx(auroc(cell_score[cell], pos), abs=1e-12)
+    assert np.isnan(auroc_of_cells(cell_score, cell, np.zeros(5_000, dtype=bool)))
 
 
 def test_binned_quantiles_are_calibrated_on_held_out_data_and_sharper_than_constant():

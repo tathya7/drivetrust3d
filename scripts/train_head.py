@@ -3,6 +3,7 @@
     python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --out outputs/head/vggt_nuscenes
     python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --out outputs/head/vggt_waymo
     python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes --out outputs/head/vggt_nuscenes_to_waymo
+    python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes --budget 1 2 5 10 25 --no-predictions --out outputs/head/lidar_budget_waymo
     python scripts/train_head.py --config ... --variants tokens "pixels only" --train-share 0.5 --train-subset 1 --out ...
     python scripts/train_head.py --config configs/experiments/vggt_nuscenes_trainval01.yaml configs/experiments/vggt_nuscenes_trainval10.yaml --ship --module outputs/models/vggt_nuscenes_head.json --out outputs/head/vggt_nuscenes_ship
     python scripts/train_head.py --config configs/experiments/vggt_waymo_val.yaml --heads-from outputs/head/vggt_nuscenes_ship --module outputs/models/vggt_waymo_head.json --out outputs/head/vggt_nuscenes_ship_to_waymo
@@ -33,6 +34,15 @@ applied to these clips raw, through their own rig's calibrator (nothing refitted
 calibrator refitted here on the other half (the head transfers, the calibrator is per rig).
 With --module too (and one head), the module for this rig is saved: that head, and a calibrator
 fitted on every pixel here (the head never saw this rig).
+
+With --budget K ... too: how much of this rig's LiDAR the transferred head needs. Each half is
+scored, as above, but with the calibrator fitted on only K of the other half's scenes: every
+K-subset when there are at most --draws of them, else --draws random ones (--seed). Two ways to
+use them, for the shipped variant's heads: refit the calibrator on the head's score, or keep the
+head's own calibrator (from its rig) and rescale each level's bounds to cover these scenes (one
+factor per level: intervals.Rescaled). The calibrator on VGGT's confidence alone, refitted on K
+scenes, is the reference. K at or above the half's scene count is the whole half, which must give
+the cross-fitted numbers above exactly (checked).
 
 With --ship, one head (tokens, no camera) is trained for a module to ship: every scene, sorted
 by night and name, is dealt in turn to SHIP_ROLES (6 of 10 train, 1 stops, 3 calibrate), and the
@@ -82,16 +92,18 @@ from drivetrust3d.eval.benchmark_pixels import (  # noqa: E402
     view_scores,
     view_similarity,
 )
-from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, LEVELS, auroc, interval_ece  # noqa: E402
+from drivetrust3d.eval.uncertainty import DELTA_THRESHOLD, LEVELS, auroc, auroc_of_cells, interval_ece  # noqa: E402
 from drivetrust3d.uncertainty.calibrator import PixelCalibrator  # noqa: E402
 from drivetrust3d.uncertainty.head import ErrorHead, bilinear_corners, load_head, save_head  # noqa: E402
 from drivetrust3d.uncertainty.intervals import (  # noqa: E402
     I90,
     Calibrator,
     Features,
+    Rescaled,
     cross_fitted,
     first_covering,
     fit_method,
+    fitted_on_scenes,
     frame_folds,
 )
 from drivetrust3d.uncertainty.module import TrustModule  # noqa: E402
@@ -361,6 +373,29 @@ def module_meta(configs, data_label, scenes: int, calibration: str, head: str) -
             "calibration": calibration, "head": head, "git": git_state(REPO_ROOT)}
 
 
+def run_budget(name, fit, x: Features, scene, scene_names, folds, night, failed, clips_of, args, reference) -> list:
+    """--budget: name's method fitted on k of the other half's scenes (fit: Features -> method),
+    scored on each half. reference: the method's cross-fitted 90% bound, which fitting on every
+    scene of the other half must reproduce (None: nothing to check against)."""
+    records, start = [], time.time()
+    for f, k, subset, used, model, rows, first, bound in fitted_on_scenes(fit, x, scene, folds, args.budget,
+                                                                          args.draws, args.seed):
+        held = folds == f
+        day, fh = ~night[held], failed[held]
+        cov = np.array([(first <= j).mean() for j in range(len(LEVELS))])
+        records.append({
+            "half": f, "k": k, "scenes": [str(scene_names[s]) for s in subset], "pixels": int(used.sum()),
+            "clips": int(sum(clips_of[s] for s in subset)), "coverage90": float(cov[I90]),
+            "coverage90_day": float((first[day] <= I90).mean()) if day.any() else None,
+            "coverage90_night": float((first[~day] <= I90).mean()) if (~day).any() else None,
+            "ece": interval_ece(cov, LEVELS), "auroc": auroc_of_cells(model.table()[:, I90].astype(np.float32), rows, fh),
+            "log_width90": float(bound.mean()), "width90": float(np.exp(bound.astype(np.float64)).mean())})
+        if reference is not None and k == len(np.unique(scene[~held])) and not np.array_equal(bound, reference[held]):
+            sys.exit(f"{name}: fitted on every scene of the other half, it should match the cross-fitted bounds")
+    print(f"Budget, {name}: {len(records)} fits in {time.time() - start:.0f} s", flush=True)
+    return records
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=Path, nargs="+", required=True, help="VGGT experiment YAML(s) of one rig")
@@ -380,8 +415,13 @@ def main() -> None:
     p.add_argument("--no-predictions", action="store_true", help="skip predictions.npz (~9 bytes per pixel)")
     p.add_argument("--ship", action="store_true", help="train one head on every scene for a module to ship (needs --module)")
     p.add_argument("--module", type=Path, help="with --ship or --heads-from: save the module (TrustModule JSON) here")
+    p.add_argument("--budget", type=int, nargs="+", metavar="K",
+                   help="with --heads-from: also fit the calibrator on only K of the other half's scenes")
+    p.add_argument("--draws", type=int, default=25, help="with --budget: at most this many scene subsets per K")
     p.add_argument("--device", default="auto")
     args = p.parse_args()
+    if args.budget and not args.heads_from:
+        p.error("--budget goes with --heads-from")
     if args.ship and (args.heads_from or not args.module or args.train_share != 1.0):
         p.error("--ship needs --module, and goes without --heads-from and --train-share")
     if args.module and not (args.ship or args.heads_from):
@@ -424,6 +464,19 @@ def main() -> None:
         first, bound = cross_fitted(name, x, folds)
         methods[name] = (first, bound, -x.conf if name == "backbone" else bound)
     arrays = {}  # extra arrays for predictions.npz
+    scene_names, scene_of_frame = np.unique([f["scene"] for f in px.frames], return_inverse=True)
+    scene_code = scene_of_frame[px.frame_id]
+    failed = x.err >= np.log(DELTA_THRESHOLD)
+    budget = {}
+    if args.budget:
+        night = px.frame_column("night") == "True"
+        clips = {}
+        for c, f in zip(scene_of_frame, px.frames):
+            clips.setdefault(c, set()).add(f["clip_id"])
+        clips_of = np.array([len(clips.get(c, ())) for c in range(len(scene_names))])
+        budget_args = (scene_code, scene_names, folds, night, failed, clips_of, args)
+        budget["calibrator (VGGT confidence) refitted on k scenes"] = run_budget(
+            "calibrator", Calibrator, x, *budget_args, reference=methods["calibrator"][1])
 
     if args.heads_from:
         src = resolve(args.heads_from)
@@ -446,6 +499,12 @@ def main() -> None:
             methods[f"head ({label}) + its own calibrator"] = (first, bound, bound)
             first, bound = cross_fitted("calibrator", xs, folds)
             methods[f"head ({label}) + calibrator refitted here"] = (first, bound, bound)
+            if args.budget and hmeta["variant"] == SHIPPED:
+                budget[f"head ({label}) + calibrator refitted on k scenes"] = run_budget(
+                    label, Calibrator, xs, *budget_args, reference=bound)
+                own_rig = Calibrator.of(own)
+                budget[f"head ({label}) + its own calibrator rescaled on k scenes"] = run_budget(
+                    f"{label}, rescaled", lambda xc: Rescaled(own_rig, xc), xs, *budget_args, reference=None)
             applied.append((model, hmeta, label, score if args.module else None))
             del q, score, xs
         meta_extra = {"heads_from": str(src)}
@@ -546,13 +605,11 @@ def main() -> None:
     del data
     gc.collect()
     print("Scoring", flush=True)
-    failed = x.err >= np.log(DELTA_THRESHOLD)
     groups = [("all", np.ones(n, dtype=bool))] + [(g, mask) for _, gs in slice_panels(px) for g, mask in gs] \
         + [("away from LiDAR edges", ~edge), ("near a LiDAR edge", edge)]
     results = {g: {name: slice_metrics(*m, failed, mask) for name, m in methods.items()} for g, mask in groups}
     ranked = {"VGGT confidence": -x.conf} | {k: m[2] for k, m in methods.items()
                                              if k == "calibrator" or "+ calibrator" in k}
-    scene_code = np.unique([f["scene"] for f in px.frames], return_inverse=True)[1][px.frame_id]
     check = checks(ranked, "calibrator", x.err, failed, folds, scene_code)
 
     meta = {"data": data_label, "scenes": len({f["scene"] for f in px.frames}), "images": len(px.frames), "pixels": n,
@@ -560,17 +617,42 @@ def main() -> None:
             "args": {k: str(v) for k, v in vars(args).items()}, "device": device, "git": git_state(REPO_ROOT),
             **meta_extra}
     (out_dir / "results.json").write_text(json.dumps({"meta": meta, "slices": results, "checks": check,
-                                                      "training": training}, indent=1))
+                                                      "training": training, "budget": budget}, indent=1))
     kept = [SHIPPED] + [v for v in VARIANTS if v not in DEFAULT_VARIANTS]  # the shipped head and the baselines
     saved = ["calibrator"] + [k for k in methods if any(k == f"head ({v}) + calibrator"
                                                         or (k.startswith(f"head ({v},") and k.endswith("refitted here"))
                                                         for v in kept)]
     if not args.no_predictions:
         np.savez(out_dir / "predictions.npz", fold=folds, **arrays, **{k.replace(" ", "_"): methods[k][1] for k in saved})
-    md = render(results, check, meta, training)
+    md = render(results, check, meta, training, budget)
     (out_dir / "report.md").write_text(md)
     print("\n" + md)
     print(f"Wrote {out_dir / 'report.md'}")
+
+
+def budget_table(budget: dict, results: dict) -> list:
+    """--budget's report: per method and k, mean (and worst or range) over every fit and half."""
+    lines = ["", "## LiDAR budget: the calibrator fitted on k of the other half's scenes", "",
+             "Each fit scores the held-out half. Coverage: mean [lowest–highest] over the fits; night: mean [lowest].",
+             "", "| method | k | fits | moments (LiDAR sweeps) | coverage90 | day | night | ECE | AUROC | width90 |",
+             "|---|---:|---:|---:|---|---:|---|---:|---:|---:|"]
+    for name, records in budget.items():
+        for k in sorted({r["k"] for r in records}):
+            rs = [r for r in records if r["k"] == k]
+            cov = np.array([r["coverage90"] for r in rs])
+            day = [r["coverage90_day"] for r in rs if r["coverage90_day"] is not None]
+            night = [r["coverage90_night"] for r in rs if r["coverage90_night"] is not None]
+            lines.append(f"| {name} | {k} | {len(rs)} | {np.mean([r['clips'] for r in rs]):.0f} | {cov.mean():.1%} "
+                         f"[{cov.min():.1%}–{cov.max():.1%}] | {np.mean(day):.1%} | "
+                         + (f"{np.mean(night):.1%} [{np.min(night):.1%}]" if night else "-")
+                         + f" | {np.mean([r['ece'] for r in rs]):.3f} | {np.mean([r['auroc'] for r in rs]):.3f} | "
+                         f"×{np.mean([r['width90'] for r in rs]):.2f} |")
+    own = [k for k in results["all"] if k.startswith(f"head ({SHIPPED},") and k.endswith("its own calibrator")]
+    for k in own:
+        r = results["all"][k]
+        lines.append(f"| {k}, nothing fitted here | 0 | 1 | 0 | {r['coverage90']:.1%} | | | {r['ece']:.3f} | "
+                     f"{r['auroc']:.3f} | ×{r['width90']:.2f} |")
+    return lines
 
 
 def table(results: dict, names) -> list:
@@ -582,7 +664,7 @@ def table(results: dict, names) -> list:
     return lines
 
 
-def render(results, check, meta, training) -> str:
+def render(results, check, meta, training, budget=None) -> str:
     a = results["all"]
     cal = "calibrator"
     transfer = "heads_from" in meta
@@ -654,6 +736,8 @@ def render(results, check, meta, training) -> str:
     for g, r in results.items():
         cells = [f"{r[k]['coverage90']:.1%} / ×{r[k]['width90']:.2f} / {r[k]['auroc']:.3f}" for k in shown]
         lines.append(f"| {g} | {r[cal]['pixels']:,} | " + " | ".join(cells) + " |")
+    if budget:
+        lines += budget_table(budget, results)
     if training:
         lines += ["", "## Training", "", "| head | best epoch | validation loss |", "|---|---:|---:|"]
         for k, t in training.items():
