@@ -1,3 +1,3 @@
 torch==2.8.0
 torchvision==0.23.0
-drivetrust3d[vggt] @ git+https://github.com/tathya7/drivetrust3d@v0.2
+drivetrust3d[vggt] @ git+https://github.com/tathya7/drivetrust3d@v1.0.0

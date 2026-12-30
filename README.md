@@ -5,15 +5,17 @@ poses in one pass, and each pixel comes with a confidence. DriveTrust3D measures
 confidence can be trusted on driving data, checked against LiDAR on nuScenes and Waymo, and adds
 a plug-in uncertainty module that tells a driving stack which pixels, poses and views to trust.
 
-> Status: v0.1, the benchmark, is tagged `v0.1`: two frozen backbones (VGGT-1B and Pi3X) on 170
-> nuScenes scenes and 50 Waymo segments. v0.2, the uncertainty module, is in progress on the `v0.2`
-> branch: a focal-length correction, a per-rig pixel calibrator, a camera pose check, a
-> downstream test, an error head on VGGT's own features, one entry point that applies them to a
-> clip, a comparison with three published uncertainty methods, stress tests with one camera
-> corrupted, and a `drivetrust3d` command that runs it on a clip, so far. Try it in the browser:
+> Status: v1.0.0, released 2026-12-29. It holds the benchmark (tagged `v0.1`: two frozen backbones,
+> VGGT-1B and Pi3X, on 170 nuScenes scenes and 50 Waymo segments) and the uncertainty module on
+> top of it: a focal-length correction, a per-rig pixel calibrator, an error head on VGGT's own
+> features and per-image checks, applied to a clip by one entry point. The module is compared with
+> three published uncertainty methods and tested under one corrupted camera and as a filter. The
+> `drivetrust3d` command runs it on a clip; try it in the browser:
 > [huggingface.co/spaces/tathyab/drivetrust3d](https://huggingface.co/spaces/tathyab/drivetrust3d).
+> The technical report's source is in `docs/report/`; its PDF is attached to the
+> [v1.0.0 release](https://github.com/tathya7/drivetrust3d/releases/tag/v1.0.0).
 
-## v0.2 so far: the uncertainty module
+## The uncertainty module
 
 The module sits on a frozen backbone and uses only what a driving stack already has: its cameras'
 calibration, LiDAR once per rig to fit the calibrator, and one metric depth scale per clip (from
@@ -330,7 +332,7 @@ confidence or the rig check alone, and with the similarity check below):
 (`drivetrust3d/viz.py`): each camera's image above the module's 90% interval, the LiDAR returns
 where the depth is off by 1.25× or more, and each flagged image with its reason.
 
-### Limitations of v0.2 so far
+### Limitations of the module
 
 - The calibrator needs LiDAR from each rig to be fitted; across rigs it does not hold.
 - The downstream test scores the depth a stack keeps; it does not measure what dropping pixels
@@ -595,7 +597,7 @@ python scripts/check_accumulated_gt.py --config configs/experiments/vggt_nuscene
 python scripts/check_accumulated_gt.py --config configs/experiments/vggt_waymo_val_ms.yaml
 ```
 
-### v0.2
+### The uncertainty module
 
 The module's results reuse the cached backbone outputs and benchmarks above; none of these steps
 runs a backbone. The focal correction is the `clip_scale_focal` alignment. The calibrator is scored
@@ -875,7 +877,7 @@ The [demo](https://huggingface.co/spaces/tathyab/drivetrust3d) shows nuScenes ex
 your own images on a GPU, with nothing to install (`demo/space/`). The `drivetrust3d` command runs VGGT and the module on one moment of a camera rig. It needs the
 VGGT install above and a module file. The nuScenes module is on the Hugging Face Hub
 ([tathyab/drivetrust3d](https://huggingface.co/tathyab/drivetrust3d)), and `--module hf:...`
-downloads it; a module you fitted with the v0.2 steps under Reproduce works the same from its
+downloads it; a module you fitted with the module's steps under Reproduce works the same from its
 path. On nuScenes (mini is enough), the first command lists the scenes and the second runs one
 keyframe:
 
@@ -957,7 +959,7 @@ backbones never train.
 
 ## Citing
 
-If you use the benchmark, cite it with `CITATION.cff` (GitHub's "Cite this repository"), and cite
+If you use the benchmark or the module, cite them with `CITATION.cff` (GitHub's "Cite this repository"), and cite
 the backbones you evaluate: [VGGT](https://github.com/facebookresearch/vggt) and
 [π3](https://github.com/yyfz/Pi3).
 
