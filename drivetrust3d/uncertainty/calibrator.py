@@ -14,7 +14,8 @@ is kept longest because it is what the confidence misses most. A camera the cali
 (another rig) uses the (confidence, depth) cells.
 
 It must be fitted per backbone and per rig, on LiDAR-scored data. Fitted on nuScenes and applied
-to Waymo, VGGT's intervals cover 96% where they claim 90%: errors differ between rigs.
+to Waymo, VGGT's intervals cover 96% where they claim 90%: errors differ between rigs. rescaled()
+adapts it to a new rig from a little of that rig's LiDAR, with one factor per level (level_factors).
 """
 
 from __future__ import annotations
@@ -31,6 +32,20 @@ from drivetrust3d.eval.uncertainty import assign_bins, confidence_bin_edges
 DEPTH_EDGES = (5.0, 10.0, 20.0, 40.0)  # metres: bands 0-5, 5-10, 10-20, 20-40, 40+
 N_CONF_BINS = 20
 MIN_PIXELS = 1000
+
+
+MIN_BOUND = 1e-6  # a bound of 0 cannot be scaled up; level_factors divides by at least this
+
+
+def level_factors(err: np.ndarray, bounds: np.ndarray, levels: Sequence[float]) -> np.ndarray:
+    """One factor per level that makes its bounds cover the level's share of these pixels:
+    the level's quantile of err / bound. err: |log(prediction / LiDAR)| per pixel; bounds:
+    (n, n_levels), the calibrator's bounds for the same pixels (split-conformal recalibration,
+    one level at a time)."""
+    err, bounds = np.asarray(err, dtype=np.float64), np.asarray(bounds, dtype=np.float64)
+    if len(err) == 0:
+        raise ValueError("no LiDAR pixels to fit the factors on")
+    return np.array([np.quantile(err / np.maximum(bounds[:, j], MIN_BOUND), level) for j, level in enumerate(levels)])
 
 
 def _cell_quantiles(cell: np.ndarray, err: np.ndarray, n_cells: int, levels: np.ndarray):
@@ -112,6 +127,18 @@ class PixelCalibrator:
         """(n, n_levels) bound on |log(prediction / truth)| per pixel and level: the truth lies in
         [depth / exp(bound), depth * exp(bound)] with the level's probability."""
         return self.table()[self.index(conf, depth, camera, camera_names)]
+
+    def rescaled(self, factors: Sequence[float]) -> "PixelCalibrator":
+        """The same cells with each level's bounds times its factor (level_factors), kept
+        non-decreasing across levels: the calibrator adapted to another rig from a little LiDAR."""
+        factors = np.asarray(factors, dtype=np.float64)
+        if factors.shape != self.levels.shape or not (factors > 0).all():
+            raise ValueError(f"need {len(self.levels)} positive factors, one per level; got {factors}")
+        previous = np.asarray(self.meta.get("rescale_factors", np.ones(len(self.levels))))
+        return PixelCalibrator(self.conf_edges, self.depth_edges, list(self.cameras), self.levels,
+                               np.maximum.accumulate(self.fine * factors, axis=-1),
+                               np.maximum.accumulate(self.coarse * factors, axis=-1),
+                               dict(self.meta, rescale_factors=(previous * factors).tolist()))
 
     def to_dict(self) -> dict:
         return {"conf_edges": self.conf_edges.tolist(), "depth_edges": self.depth_edges.tolist(),

@@ -139,6 +139,7 @@ class Trust:
     focal_factor: np.ndarray  # (S,) true / predicted focal length, already in `depth`
     scale: float
     views: ViewTrust
+    cells: Optional[np.ndarray] = None  # (S, H, W) int32: each pixel's row of the calibrator's table; -1 = padding
 
     @property
     def lower(self) -> np.ndarray:
@@ -182,6 +183,26 @@ class TrustModule:
         similar = {} if view_similarity is None else similarity_quantiles(view_similarity, view_channels)
         return cls(backbone, cal, quantiles, dict(meta or {}, images=int(len(view_conf))), head, dict(head_meta or {}),
                    similar, None if typical_scale is None else float(typical_scale))
+
+    def rescaled(self, err: np.ndarray, cells: np.ndarray, typical_scale: Optional[float] = None,
+                 info: Optional[dict] = None) -> "TrustModule":
+        """This module adapted to another rig from a little of its LiDAR: each level's bounds scaled
+        by one factor (calibrator.level_factors), fitted on that rig's LiDAR pixels; everything else
+        kept (the head, the cells, the image checks' thresholds).
+
+        err: |log(depth / LiDAR depth)| per LiDAR pixel of the new rig's clips, with the module's
+        own depth (Trust.depth); cells: those pixels' Trust.cells. typical_scale: the new rig's
+        (the median LiDAR scale of its clips). On Waymo, with the nuScenes module, 10 segments
+        (80 clips) brought 90% intervals from 96% to 89.7% coverage on other segments
+        (README, "How much LiDAR a new rig needs").
+        """
+        from drivetrust3d.uncertainty.calibrator import level_factors
+
+        factors = level_factors(err, self.calibrator.table()[np.asarray(cells)], self.calibrator.levels)
+        meta = dict(self.meta, rescaled=dict(info or {}, factors=factors.tolist(), pixels=int(len(err))))
+        return TrustModule(self.backbone, self.calibrator.rescaled(factors), self.view_quantiles, meta, self.head,
+                           self.head_meta, self.similarity_quantiles,
+                           self.typical_scale if typical_scale is None else float(typical_scale))
 
     def save(self, path: Union[str, Path]) -> None:
         """One JSON file; a head goes next to it as <name>.head.pt."""
@@ -295,12 +316,14 @@ class TrustModule:
             conf = np.nan_to_num(self.head_score(output, depth, tokens, channels))  # padding: any bin, NaN later
         rows = self.calibrator.index(conf, depth, camera, list(channels))
         bound = self.calibrator.table()[:, j[0]][rows].astype(np.float32)
+        cells = rows.astype(np.int32)
         depth = depth.astype(np.float32)
         inside = np.zeros((S, H, W), dtype=bool)
         for i, (x0, y0, w, h) in enumerate(output.content_boxes()):
             inside[i, y0:y0 + h, x0:x0 + w] = True
         depth[~inside] = np.nan
         bound[~inside] = np.nan
+        cells[~inside] = -1
 
         conf = view_confidence(output, self.backbone)
         rank = np.interp(conf, self.view_quantiles, RANKS)
@@ -321,4 +344,4 @@ class TrustModule:
                    | (np.nan_to_num(similarity_rank, nan=1.0) < low_similarity))
         views = ViewTrust(list(channels), lens_disagreement(np.asarray(intrinsics)[:, 0, 0], output.intrinsics[:, 0, 0]),
                           rig, conf, rank, flagged, similarity, similarity_rank)
-        return Trust(depth, bound, float(levels[j[0]]), factor, float(scale), views)
+        return Trust(depth, bound, float(levels[j[0]]), factor, float(scale), views, cells)

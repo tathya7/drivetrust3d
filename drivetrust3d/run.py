@@ -112,6 +112,54 @@ def run_clip(backbone, module: TrustModule, images: Sequence, channels: Sequence
     return ClipResult(trust, input_images(images), depth, source)
 
 
+def depth_at_input(depth: np.ndarray, box, canvas_size) -> np.ndarray:
+    """A sparse LiDAR depth map at an image's own size (H x W metres, 0 = no return) moved to where
+    the image sits in the backbone input (box: x0, y0, width, height; canvas_size: width, height):
+    each return goes to the input pixel holding its pixel's centre, the nearest return winning."""
+    depth = np.asarray(depth, dtype=np.float32)
+    H, W = depth.shape
+    x0, y0, w, h = (int(b) for b in box)
+    v, u = np.nonzero(depth > 0)
+    d = depth[v, u]
+    ui = np.minimum(np.floor((u + 0.5) * w / W).astype(np.int64), w - 1) + x0
+    vi = np.minimum(np.floor((v + 0.5) * h / H).astype(np.int64), h - 1) + y0
+    out = np.zeros((int(canvas_size[1]), int(canvas_size[0])), dtype=np.float32)
+    order = np.argsort(-d, kind="stable")  # farthest first, so the nearest is written last
+    out[vi[order], ui[order]] = d[order]
+    return out
+
+
+def lidar_pixels(result: ClipResult):
+    """(err, cells) over the clip's LiDAR returns: |log(depth / LiDAR depth)| with the module's
+    depth, and each pixel's calibrator cell (Trust.cells), for rescaling and coverage."""
+    if result.lidar is None:
+        raise ValueError("this clip was run without LiDAR")
+    t = result.trust
+    m = (result.lidar > 0) & np.isfinite(t.depth) & (t.cells >= 0)
+    return np.abs(np.log(t.depth[m].astype(np.float64) / result.lidar[m])), t.cells[m]
+
+
+def rescale_module(module: TrustModule, pixels: Sequence, scales: Sequence[float],
+                   info: Optional[dict] = None) -> TrustModule:
+    """The module adapted to another rig from clips of it run with LiDAR (run_clip with lidar):
+    pixels, lidar_pixels() of each clip; scales, their LiDAR scales. TrustModule.rescaled on the
+    pixels, with the median scale as the rig's typical scale."""
+    err = np.concatenate([e for e, _ in pixels])
+    cells = np.concatenate([c for _, c in pixels])
+    return module.rescaled(err, cells, float(np.median(scales)) if len(scales) else None,
+                           dict(info or {}, clips=len(pixels)))
+
+
+def coverage(module: TrustModule, pixels: Sequence, level: float = 0.9) -> float:
+    """Share of the LiDAR depths (lidar_pixels() of each clip) inside the module's interval at
+    level. The clips may have been run with another module of the same cells, e.g. the one this
+    module was rescaled from: rescaling keeps every pixel's cell."""
+    j = int(np.flatnonzero(np.isclose(module.calibrator.levels, level))[0])
+    err = np.concatenate([e for e, _ in pixels])
+    cells = np.concatenate([c for _, c in pixels])
+    return float((err <= module.calibrator.table()[cells, j]).mean())
+
+
 def _number(x) -> Optional[float]:
     x = float(x)
     return None if math.isnan(x) else round(x, 4)

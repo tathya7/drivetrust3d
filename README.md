@@ -206,8 +206,9 @@ interval level (nine numbers) fitted so that each level covers its share of the 
   at night, 90.9% by day): one factor per level cannot learn that night is worse on this rig.
 
 So the calibrator does not have to be refitted on a new rig: rescaled on about 10 segments of its
-LiDAR, it holds close to 90% and keeps the ranking the head brought. A rig with a different
-camera layout than nuScenes and Waymo is untested.
+LiDAR, it holds close to 90% and keeps the ranking the head brought. `drivetrust3d rescale` does
+this from a rig's clips (Running the module on a clip). A rig with a different camera layout than
+nuScenes and Waymo is untested.
 
 ![Coverage and AUROC of the nuScenes error head on held-out Waymo segments against the number of Waymo segments whose LiDAR fitted the calibrator, for its nuScenes calibrator rescaled, a calibrator refitted, and VGGT's confidence with a calibrator refitted](docs/figures/lidar_budget.png)
 
@@ -360,8 +361,8 @@ where the depth is off by 1.25× or more, and each flagged image with its reason
 ### Limitations of the module
 
 - The calibrator does not hold across rigs as it is. Rescaled on about 10 segments of a new
-  rig's LiDAR it holds close to 90% on Waymo, though 2–4 points under at night (point 6); other
-  rigs are untested, and the module has no command for the rescaling yet.
+  rig's LiDAR it holds close to 90% on Waymo, though 2–4 points under at night (point 6), and
+  `drivetrust3d rescale` does it for any rig; other rigs are untested.
 - The downstream test scores the depth a stack keeps; it does not measure what dropping pixels
   does to planning.
 - The pose check covers one moment per clip. Whether the night orientation errors also corrupt
@@ -955,7 +956,42 @@ Add `"intrinsics"` (one 3×3 matrix per image, at its own size) for the focal co
 rig's typical scale, the median over the clips it was fitted on: the depth is then relative (on
 nuScenes, half the clips' scales are more than 1.25× from it), but the interval widths and the
 flags hold. Give `--scale` if the metric scale is known. On a rig the module was not fitted on,
-the intervals are not calibrated (point 2: one fit per rig).
+the intervals are not calibrated (point 2: one fit per rig): rescale it first.
+
+### On another rig
+
+`drivetrust3d rescale` adapts the module to another rig from a few of its clips with LiDAR (point
+6: about 10 segments, 80 sweeps, are enough on Waymo). It runs VGGT and the module on them, fits
+one factor per interval level so that each level covers its share of their LiDAR depths, and saves
+the module with those factors and the rig's typical scale; the head and the image checks stay as
+they are. Clips marked `"check": true` are held out, and it prints their coverage before and after:
+
+```bash
+drivetrust3d rescale --clips my_rig.json --module hf:tathyab/drivetrust3d/vggt_nuscenes_head.json --save outputs/models/my_rig.json
+```
+
+```json
+{"clips": [
+  {"images": ["0/front.jpg", "0/right.jpg", "0/left.jpg"], "channels": ["front", "right", "left"],
+   "lidar": ["0/front.npy", "0/right.npy", "0/left.npy"]},
+  {"images": ["1/front.jpg", "1/right.jpg", "1/left.jpg"], "channels": ["front", "right", "left"],
+   "lidar": ["1/front.npy", "1/right.npy", "1/left.npy"], "check": true}
+]}
+```
+
+Each `.npy` is one image's LiDAR depth at that moment, in metres at the image's own size (0 = no
+return); paths are relative to the JSON file. Add `"intrinsics"` per clip as for `images`. Then
+pass `--module outputs/models/my_rig.json` to the other commands. On a nuScenes or Waymo copy,
+`--dataset` and `--dataroot` take the place of `--clips`:
+
+```bash
+drivetrust3d rescale --dataset waymo --dataroot data/waymo/v2.0.1/validation --fit 10 --check 10 --module hf:tathyab/drivetrust3d/vggt_nuscenes_head.json --save outputs/rescale/vggt_nuscenes_head_waymo10.json
+```
+
+This fits on the first 10 segments by name and checks on the next 10 (36 minutes on a Mac): the
+nuScenes module's 90% intervals cover 94.7% of the held-out LiDAR as they are, and 89.0% rescaled
+(their bounds × 0.73). Cameras the module never saw use its cells for all cameras pooled, so one
+factor per level cannot learn that one camera of the new rig is worse than the others.
 
 ## Layout
 

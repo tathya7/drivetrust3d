@@ -223,7 +223,7 @@ class WaymoSource:
     def clip(self, scene: str, start: int, clips: dict) -> ClipInputs:
         seg = self.segment(scene)
         timestamps = [seg.timestamps[start + i * clips["stride"]] for i in range(clips["num_steps"])]
-        images, channels, steps, sizes = [], [], [], []
+        images, channels, steps, sizes, intrinsics = [], [], [], [], []
         for step, ts in enumerate(timestamps):
             cams = seg.cameras(ts)
             for ch in self.camera_order:
@@ -231,8 +231,9 @@ class WaymoSource:
                 channels.append(ch)
                 steps.append(step)
                 sizes.append((cams[ch].width, cams[ch].height))
+                intrinsics.append(np.asarray(cams[ch].intrinsics, dtype=np.float64))
         return ClipInputs(f"{scene}_{start:03d}", scene, start, images, channels, steps, sizes,
-                          {"timestamps": timestamps})
+                          {"timestamps": timestamps}, intrinsics)
 
     def conditions(self, scene: str) -> Dict[str, bool]:
         """Waymo labels each segment Day, Dawn/Dusk or Night; Dawn/Dusk counts as day here."""

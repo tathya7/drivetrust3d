@@ -20,7 +20,7 @@ import numpy as np
 
 from drivetrust3d.eval.benchmark_pixels import BenchmarkPixels
 from drivetrust3d.eval.uncertainty import LEVELS, BinnedQuantiles, assign_bins, log_ratio_error
-from drivetrust3d.uncertainty.calibrator import PixelCalibrator
+from drivetrust3d.uncertainty.calibrator import PixelCalibrator, level_factors
 
 N_CALIBRATION_BINS = 20
 I90 = list(LEVELS).index(0.9)
@@ -84,13 +84,9 @@ class Rescaled:
     (split-conformal recalibration, one level at a time), however few pixels there are. Bounds are
     kept non-decreasing across levels."""
 
-    MIN_BOUND = 1e-6
-
     def __init__(self, base, x: Features):
         self.base = base
-        rows, table = base.index(x), base.table()
-        self.factors = np.array([np.quantile(x.err / np.maximum(table[rows, j], self.MIN_BOUND), level)
-                                 for j, level in enumerate(LEVELS)])
+        self.factors = level_factors(x.err, base.table()[base.index(x)], LEVELS)
 
     def table(self) -> np.ndarray:
         return np.maximum.accumulate(self.base.table() * self.factors, axis=1)
