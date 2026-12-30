@@ -936,7 +936,9 @@ drivetrust3d/
   corrupt/      stress tests: one camera image noisy, blurred, black, from another scene, or left out
   viz.py        the trust figure: each camera's image above the module's interval map
   run.py, cli.py  one clip through VGGT and the module, and the `drivetrust3d` command around it
+  serve.py      the demo's GPU worker (RunPod Serverless)
 scripts/        command-line entry points
+demo/           the Hugging Face Space (space/: app and its nuScenes examples) and its worker image (runpod/)
 docs/figures/   figures shown in this README
 notebooks/      Kaggle runner for GPU extraction
 tests/          unit tests on a synthetic nuScenes fixture

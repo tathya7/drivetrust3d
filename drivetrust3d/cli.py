@@ -56,16 +56,13 @@ def print_summary(info: dict, out_dir: Path) -> None:
     print(f"\nWrote {', '.join(str(out_dir / f) for f in files)}")
 
 
-def nuscenes(args, load) -> None:
+def nuscenes_keyframe(source, scene: str, keyframe: int):
+    """(clip, cam_to_world, lidar) for run_clip: one keyframe's six cameras, their poses and a
+    function giving its LiDAR depth at the backbone input."""
     from drivetrust3d.backbones.vggt import preprocess
-    from drivetrust3d.data.sources import NuScenesSource
-    from drivetrust3d.run import MIN_DEPTH, run_clip, save_result
+    from drivetrust3d.run import MIN_DEPTH
 
-    source = NuScenesSource(Path(args.dataroot), args.version)
-    if not args.scene:
-        print("\n".join(source.scenes()))
-        return
-    clip = source.clip(args.scene, args.keyframe, {"num_steps": 1, "stride": 1})
+    clip = source.clip(scene, keyframe, {"num_steps": 1, "stride": 1})
     meta = dict(clip.meta, scene=clip.scene, steps=clip.steps, channels=clip.channels)
     _, boxes = preprocess(clip.images)  # where each image sits in the backbone input
     cam_to_world = np.stack([pose for pose, _ in source.camera_poses(meta, boxes)])
@@ -74,6 +71,18 @@ def nuscenes(args, load) -> None:
         return np.stack([t.depth for t in source.ground_truth(meta, output.image_size, output.content_boxes(),
                                                                 MIN_DEPTH)])
 
+    return clip, cam_to_world, lidar
+
+
+def nuscenes(args, load) -> None:
+    from drivetrust3d.data.sources import NuScenesSource
+    from drivetrust3d.run import run_clip, save_result
+
+    source = NuScenesSource(Path(args.dataroot), args.version)
+    if not args.scene:
+        print("\n".join(source.scenes()))
+        return
+    clip, cam_to_world, lidar = nuscenes_keyframe(source, args.scene, args.keyframe)
     backbone, module = load()
     result = run_clip(backbone, module, clip.images, clip.channels, intrinsics=clip.intrinsics,
                       cam_to_rig=cam_to_world, steps=clip.steps, lidar=lidar)
