@@ -1,0 +1,656 @@
+% DriveTrust3D technical report. Build from this folder: tectonic main.tex (or pdflatex + bibtex).
+% figures/outlier.png holds nuScenes camera images, which never go in this repository (it and the
+% PDF are git-ignored). Make it from the repository root with the README's stress-test command
+% plus --figures scene-0036_010, then copy
+% outputs/stress/vggt_nuscenes/figures/scene-0036_010_outlier.png to docs/report/figures/outlier.png.
+% Every number below is from the repository's README, which says how each was produced.
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{placeins}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{enumitem}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\newcommand{\x}{\ensuremath{\times}}
+
+\title{\textbf{DriveTrust3D: Calibrated Uncertainty for Frozen\\Feed-Forward 3D Models on Driving Data}}
+\author{Tathya Bhatt\\[2pt]\small\url{https://github.com/tathya7/drivetrust3d}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Feed-forward 3D models such as VGGT and $\pi^3$ turn a set of camera images into depth, 3D points
+and camera poses in one pass, with a confidence for every pixel. We test whether that confidence
+can be trusted on driving data, against LiDAR on 170 nuScenes scenes (85 at night) and 50 Waymo
+segments, fitting one depth scale per multi-camera clip, as a driving stack would have to. Both
+VGGT-1B and Pi3X are confidently wrong about nuScenes' wide-angle rear camera: they misread its
+focal length, and the resulting scale error covers the whole camera, which per-pixel confidence
+cannot express. At night VGGT also turns that camera more than $90^\circ$ from its place on the
+rig in 46\% of clips. We then build a plug-in uncertainty module on the frozen backbone: a
+focal-length correction, a per-rig calibrator, a 0.7M-parameter error head on VGGT's last-layer
+tokens, and three per-image checks. On held-out nuScenes scenes it raises the AUROC for finding
+failed pixels from 0.657 (VGGT's confidence) to 0.830, while its 90\% intervals hold 89.0\% of LiDAR
+depths. It ranks failures ahead of adaptations of Trust3R, ReVar3R and RobustVGGT, narrowly over
+Trust3R. Dropping the 20\% of pixels it trusts least leaves 18.9\% failed, against 25.3\% when
+dropping by VGGT's confidence. When one camera is replaced by the same camera's image from another
+scene, its intervals do not widen, but a feature-similarity check flags 96\% of those images. Code,
+module weights, a command-line tool and a browser demo are public.
+\end{abstract}
+
+\section{Introduction}
+
+Feed-forward reconstruction models predict per-pixel depth and 3D points, camera poses and a
+per-pixel confidence from a set of images in a single forward pass~\citep{wang2024dust3r,wang2025vggt,wang2025pi3}.
+For a driving stack that might run one on its surround cameras, the confidence matters as much as
+the geometry: it decides which depths, and which cameras, to rely on. How far it can be relied on
+in driving has not been measured. Driving rigs combine lenses of different fields of view, night,
+moving objects and far range, and neither nuScenes~\citep{caesar2020nuscenes} nor
+Waymo~\citep{sun2020waymo} is in VGGT's training data.
+
+This report does two things. First, it audits the confidence of two frozen models, VGGT-1B and
+Pi3X, against LiDAR, with one metric scale shared by all cameras of a clip rather than one fitted
+to each image (Section~\ref{sec:audit}). Second, it builds a module on the frozen backbone that
+gives each pixel a calibrated depth interval and each camera image a verdict, and evaluates it on
+held-out scenes, against three published methods, under corrupted inputs and as a filter
+(Sections~\ref{sec:module}--\ref{sec:results}). The contributions are:
+\begin{itemize}
+  \item A LiDAR-checked audit of two feed-forward models' confidence on 170 nuScenes scenes and 50
+  Waymo segments, sliced by camera, moving objects, night, rain and distance. Both models are
+  confidently wrong about nuScenes' $89^\circ$ rear camera because they misread its lens, and VGGT
+  places that camera facing the wrong way in nearly half of night clips.
+  \item A plug-in uncertainty module: a focal-length correction, a per-rig calibrator, a small error
+  head on VGGT's tokens trained with the pinball loss, and checks of each image's confidence,
+  orientation on the rig and similarity to the first image.
+  \item An evaluation on held-out scenes against adaptations of Trust3R~\citep{zhu2026trust3r},
+  ReVar3R~\citep{mahdi2026revar3r} and RobustVGGT~\citep{han2025robustvggt}, with three training runs
+  and scene-resampled paired intervals, plus stress tests with one corrupted camera and a
+  downstream filtering test.
+  \item Code (MIT), the fitted nuScenes module, a command-line tool and a browser demo.
+\end{itemize}
+
+\section{Related work}
+
+\paragraph{Feed-forward 3D reconstruction.} DUSt3R~\citep{wang2024dust3r} regresses point maps for
+image pairs, each with a per-pixel confidence. VGGT~\citep{wang2025vggt} predicts camera
+parameters, depth maps, point maps and tracks for one to hundreds of views in a single transformer
+pass, again with confidence maps. $\pi^3$~\citep{wang2025pi3} removes the fixed reference view with
+a permutation-equivariant design. We evaluate VGGT-1B and Pi3X, the version of $\pi^3$ its
+authors recommend, both frozen.
+
+\paragraph{Uncertainty for feed-forward 3D.} Trust3R~\citep{zhu2026trust3r} trains an evidential
+head~\citep{amini2020evidential} on the backbone's features. ReVar3R~\citep{mahdi2026revar3r}
+estimates uncertainty from the spread of predictions under input perturbations.
+RobustVGGT~\citep{han2025robustvggt} finds that VGGT's features separate outlier views and uses
+them to reject views unlike the first. Our error head is quantile
+regression~\citep{koenker1978regression}, and its intervals are calibrated per slice in the sense
+of calibrated regression~\citep{kuleshov2018accurate}.
+
+\paragraph{Depth on driving data.} We use the usual $\delta<1.25$ threshold~\citep{eigen2014depth}
+to call a depth failed. Rescaling depth by focal length, as in Metric3D~\citep{yin2023metric3d},
+is the principle behind our focal correction. Our corruptions follow ImageNet-C's middle
+severity~\citep{hendrycks2019benchmarking}.
+
+\section{Benchmark}
+\label{sec:setup}
+
+\paragraph{Data.} nuScenes~\citep{caesar2020nuscenes}: two trainval parts, 85 day scenes (part 01,
+Boston and Singapore) and 85 night scenes (part 10, all in Singapore). Each clip is one moment
+seen by all six cameras: five $65^\circ$ cameras and one $89^\circ$ rear camera (CAM\_BACK). That
+gives 1,384 clips and 8,304 images. Waymo Open Dataset v2~\citep{sun2020waymo}: 50 validation
+segments (19 at night), five cameras sharing one $50^\circ$ lens, 400 clips and 2,000 images.
+Ground truth is a single LiDAR sweep projected into each camera (with rolling-shutter compensation
+on Waymo), scored between 1 and 80\,m. Moving-object labels come from the annotated 3D boxes.
+
+\paragraph{Backbones.} VGGT-1B~\citep{wang2025vggt} at $518\times294$ on nuScenes, and Pi3X at
+$672\times378$, both pinned to a tested commit and frozen. Depth is the camera-frame $z$.
+
+\paragraph{One scale per clip.} The predicted depth has no metric scale. The usual protocol fits a
+scale (and shift) to each image, but a driving stack cannot refit each camera to LiDAR at run
+time. We fit one scale per clip, shared by its cameras: the median of LiDAR over predicted depth
+across the clip's pixels.
+
+\paragraph{Metrics.} A pixel \emph{fails} when $\max(d/d^\ast, d^\ast/d) \ge 1.25$, with $d$ the
+aligned prediction and $d^\ast$ the LiDAR depth. AUROC measures how well a score ranks failed
+pixels above the rest: 0.5 is chance, and below 0.5 the most confident pixels are the most wrong.
+An uncertainty method predicts, for each pixel and level $\alpha \in \{0.1, \dots, 0.9\}$, a bound
+$b_\alpha$ on $e = |\log(d/d^\ast)|$, i.e.\ the interval $[d e^{-b_\alpha}, d e^{b_\alpha}]$.
+Coverage is the share of LiDAR depths inside the interval. Calibration error is the mean
+$|\alpha - \text{coverage}_\alpha|$ over the nine levels. Width is reported as the mean $b_{0.9}$
+(log space) or as the factor $e^{b_{0.9}}$.
+
+\paragraph{Held-out evaluation.} Every learned or fitted part is scored on scenes it never saw.
+Scenes are split into two halves, and each half is scored by models fitted on the other. Within
+the fitting half, the error head trains on three of every five scenes, stops on the fourth and is
+calibrated on the fifth.
+
+\section{What the audit finds}
+\label{sec:audit}
+
+\begin{table}[t]
+\centering
+\caption{Depth error against LiDAR under three alignments. Failed and AUROC use one scale per clip.}
+\label{tab:audit}
+\small
+\begin{tabular}{llrrrrrr}
+\toprule
+ & & & \multicolumn{3}{c}{AbsRel} & & \\
+\cmidrule(lr){4-6}
+ & & & \multicolumn{2}{c}{per image} & per clip & & \\
+Data & Model & images & scale+shift & scale & scale & failed & AUROC \\
+\midrule
+nuScenes, 85 day & VGGT & 4,098 & 0.128 & 0.166 & 0.203 & 27.0\% & 0.57 \\
+ & Pi3X & 4,098 & 0.093 & 0.100 & 0.152 & 25.8\% & 0.69 \\
+nuScenes, 85 night & VGGT & 4,206 & 0.191 & 0.224 & 0.258 & 41.4\% & 0.64 \\
+ & Pi3X & 4,206 & 0.166 & 0.187 & 0.238 & 41.1\% & 0.66 \\
+Waymo, 50 (19 night) & VGGT & 2,000 & 0.092 & 0.108 & 0.144 & 15.7\% & 0.78 \\
+ & Pi3X & 2,000 & 0.072 & 0.079 & 0.090 & 9.2\% & 0.87 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:audit} gives the headline numbers. Sharing one scale across a clip's cameras raises
+AbsRel by 25--63\% over a scale and shift per image, for both models on every set. Per-image
+scoring therefore hides much of the error a driving stack would see.
+
+\paragraph{Both models are confidently wrong about the wide-angle rear camera.} With one scale per
+clip, CAM\_BACK fails on 55\% of its pixels with VGGT and 78\% with Pi3X (29\% and 22\% on the
+other five cameras), and its error does not fall as confidence rises: AUROC 0.53 and 0.35 over the
+170 scenes, against 0.65 and 0.81 on the other cameras (Figure~\ref{fig:camback}). The error is a
+scale error over the whole camera. Both models place CAM\_BACK's depth too far relative to the
+other cameras (its own best scale is 0.80--0.82 of the rig's for VGGT and 0.69--0.74 for Pi3X).
+Given its own scale, it is an ordinary camera: 25\% (VGGT) and 19\% (Pi3X) of its pixels fail, and
+Pi3X's AUROC there is 0.84. Per-pixel confidence cannot flag an error that is the same for every
+pixel of a camera: intervals from either model's confidence that claim 50\% coverage of CAM\_BACK
+hold 25\% (VGGT) and 15\% (Pi3X).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.82\linewidth]{../figures/cam_back_confidence.png}
+\caption{Mean depth error per confidence percentile, CAM\_BACK against the other five cameras, for
+VGGT and Pi3X on 170 nuScenes scenes with one scale per clip. On CAM\_BACK the error does not fall
+as confidence rises.}
+\label{fig:camback}
+\end{figure}
+
+\paragraph{The cause is a misread lens.} A lens test centre-crops one camera to narrow its field of
+view and reruns the clip, or runs single cameras alone (Figure~\ref{fig:lens}, 40 day scenes).
+Pi3X reads CAM\_BACK's $89^\circ$ as $87^\circ$ alone but as $71^\circ$ inside the six-camera
+clip, pulled towards the other cameras' $65^\circ$. Cropped to $65^\circ$, the problem disappears:
+scale 0.98 of the rig's (0.75 uncropped), AbsRel 0.107 (0.341), AUROC 0.83 (0.34). Narrowing
+CAM\_FRONT to $35^\circ$ produces the mirror error. VGGT follows the front camera's lens as it
+narrows but reads CAM\_BACK $10$--$15^\circ$ too narrow at every crop, and alone ($80^\circ$ for
+$89^\circ$). Seeing each camera at four moments (1.5\,s, 20 day scenes) improves the other cameras
+but leaves CAM\_BACK's focal length and scale where they were.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.82\linewidth]{../figures/lens_fov.png}
+\caption{Field of view each model assumes against the true one, for CAM\_BACK and CAM\_FRONT
+cropped inside the clip and run alone.}
+\label{fig:lens}
+\end{figure}
+
+\paragraph{Elsewhere, Pi3X's confidence is more useful than VGGT's.} Over the 170 scenes Pi3X is
+more accurate and ranks failures better: on moving objects (AbsRel 0.21 against 0.54;
+confidence-based 90\% intervals hold 89\% against 83\%), beyond 40\,m (78\% coverage against
+68\%) and on Waymo (AUROC 0.87 against 0.78).
+
+\paragraph{Night.} Night raises AbsRel by 27\% (VGGT) and 57\% (Pi3X). Both models lower their
+confidence at night, and intervals from it still hold 89--90\%. At night Pi3X overestimates every
+nuScenes camera's focal length (1.22\x{} on the $65^\circ$ cameras, 1.94\x{} on CAM\_BACK; about
+1.0\x{} and 1.4\x{} by day). The same Singapore district reads 0.97\x{} by day and 1.21\x{} at
+night, so the cause is darkness rather than place.
+
+\paragraph{As intervals, neither confidence is sharper than none.} Mapped to intervals holding
+90\% of LiDAR depths, either model's confidence gives intervals no narrower on average than one
+interval shared by every pixel (nuScenes: \x1.75 against \x1.72 for VGGT, \x1.70 against \x1.67
+for Pi3X). The confidence moves width towards night, far range and moving objects rather than
+narrowing intervals overall.
+
+\paragraph{VGGT turns the rear cameras the wrong way at night.} Comparing each image's predicted
+orientation with the rig's calibration, after a robust alignment of the clip to the rig
+(Table~\ref{tab:rig}): by day VGGT is good (median $2.5^\circ$ on nuScenes), but at night it turns
+CAM\_BACK more than $90^\circ$ in 46\% of nuScenes clips and the two side-rear cameras in 16--19\%.
+Pi3X, on the same images, is more than $30^\circ$ off on 2.5\%. The depth benchmark cannot see
+this, because depth is scored in each camera's own frame.
+
+\begin{table}[t]
+\centering
+\caption{Share of images more than $30^\circ$ off the rig (more than $90^\circ$ in brackets).}
+\label{tab:rig}
+\small
+\begin{tabular}{lrrr}
+\toprule
+ & day & night & night, CAM\_BACK \\
+\midrule
+VGGT, nuScenes & 1.7\% (0.6\%) & 25.5\% (14.3\%) & 64.8\% (46.4\%) \\
+Pi3X, nuScenes & 0.0\% (0.0\%) & 2.5\% (1.3\%) & 2.4\% (1.7\%) \\
+VGGT, Waymo & 0.6\% (0.0\%) & 10.1\% (3.8\%) & -- \\
+Pi3X, Waymo & 0.0\% (0.0\%) & 2.1\% (1.4\%) & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{The uncertainty module}
+\label{sec:module}
+
+The module sits on the frozen backbone and uses only what a driving stack already has: its
+cameras' intrinsics and extrinsics, LiDAR once per rig to fit it, and one metric depth scale per
+clip at run time. It is fitted once per backbone and rig and applied in one call per clip, which
+returns focal-corrected depth with a 90\% interval per pixel and a verdict per image.
+
+\paragraph{Focal-length correction.} Each backbone reports the focal length $f^{\text{pred}}_i$ it
+assumes for image $i$. Multiplying the image's depth by $f^{\text{true}}_i / f^{\text{pred}}_i$
+before the clip's scale is fitted undoes the scale error of a misread lens, with no LiDAR and no
+training. All results below are after this correction, so no method can win by learning that
+CAM\_BACK is bad.
+
+\paragraph{Per-rig calibrator.} Each pixel falls in a cell of 20 confidence bins (equal-count),
+5 depth bands (0--5, 5--10, 10--20, 20--40 and beyond 40\,m, on the corrected, scaled depth) and
+its camera. The calibrator stores the empirical quantiles of $e$ in each cell at the nine levels,
+and cells with fewer than 1,000 LiDAR pixels fall back to coarser ones.
+
+\paragraph{Error head.} A small network reads VGGT's last-layer patch tokens (2,048 channels per
+$14\times14$ patch). It applies a layer norm, a linear map to 256 channels and a $3\times3$
+convolution to 64. It reads this embedding at each pixel by bilinear interpolation between patch
+centres, and appends the pixel's standardised log confidence, log depth and position in the image.
+A two-layer MLP (width 128) outputs non-negative increments whose cumulative sums are the
+quantiles of $e$ at the nine levels, so they never cross. It is trained with the pinball
+loss~\citep{koenker1978regression}, starting from the training pixels' error quantiles. Training
+uses AdamW (learning rate $10^{-3}$, weight decay $10^{-2}$) for at most 40 epochs, stopping after
+6 without a better validation loss. The head has 0.7M parameters and no camera input, so nothing
+in it belongs to one rig. VGGT's tokens are computed once per clip and cached, and VGGT never
+trains. The calibrator then turns the head's 90\% quantile, in place of VGGT's confidence, into
+intervals per depth band and camera.
+
+\paragraph{Per-image checks.} An image is flagged when any of three checks fires:
+\begin{itemize}
+  \item \emph{Confidence:} its mean log confidence is below that of 10\% of the calibration images.
+  \item \emph{Rig:} the backbone places it more than $30^\circ$ from its known orientation on the
+  rig. The clip is first rotated onto the rig by a fit that a minority of misread cameras cannot
+  pull (views within $10^\circ$ of a proposed alignment count as agreeing). The tilt from assuming a
+  centred principal point is removed.
+  \item \emph{Similarity:} its features are less like the first image's than those of 10\% of the
+  same camera's calibration images. Each image's feature is the mean of its L2-normalised
+  last-layer patch tokens (channels 1024--2047, as in RobustVGGT's code), and similarity is the dot
+  product with the first image's. Ranking per camera matters, because a rear camera is typically
+  far less like the front one than a side camera is. The check reuses the tokens the head reads.
+\end{itemize}
+The thresholds were set by hand, not tuned. The similarity share copies the confidence one and was
+fixed before the stress test was rerun with it.
+
+\paragraph{Without LiDAR.} The module stores the median clip scale of its calibration clips (24.3
+for VGGT on nuScenes) and assumes it when a clip has no metric scale. The depth is then relative:
+only about half of nuScenes clips' scales are within 1.25\x{} of the median. The interval widths
+and flags still hold, because the intervals depend on the depth band, which this rarely changes.
+
+\section{Results}
+\label{sec:results}
+
+\begin{table}[t]
+\centering
+\caption{Focal-length correction, 170 nuScenes scenes, one scale per clip.}
+\label{tab:focal}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{2}{c}{failed} & \multicolumn{2}{c}{AUROC} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+ & images only & corrected & images only & corrected \\
+\midrule
+VGGT, CAM\_BACK & 55.5\% & 27.0\% & 0.53 & 0.66 \\
+VGGT, all six cameras & 34.4\% & 27.8\% & 0.62 & 0.66 \\
+Pi3X, CAM\_BACK & 78.3\% & 20.9\% & 0.35 & 0.84 \\
+Pi3X, all six cameras & 33.6\% & 21.3\% & 0.70 & 0.81 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Focal correction.} Table~\ref{tab:focal}. On Waymo the correction lowers VGGT's failure
+rate from 15.7\% to 12.9\% and leaves Pi3X where it was (9.2\% and 9.0\%). Giving Pi3X the true
+intrinsics as input instead (40 scenes) brings CAM\_BACK to 18.8\% failed, against 21.2\% for the
+correction on the same clips.
+
+\paragraph{The calibrator fixes calibration within slices but does not narrow intervals.} For
+VGGT on nuScenes, AUROC rises from 0.66 to 0.71 (0.74 on CAM\_BACK); on Waymo, where one lens is
+shared, from 0.81 to 0.82. Calibration error falls from 0.135 to 0.051 at 20--40\,m and from 0.065
+to 0.023 at 1--10\,m, and CAM\_BACK's 90\% intervals narrow from \x1.73 to \x1.62 while still
+holding 90\%. On Waymo, calibration error beyond 40\,m falls from 0.143 to 0.075. Two things are
+not fixed. Beyond 40\,m on nuScenes, 90\% intervals hold 67\% of LiDAR depths, and on moving
+objects 83\%: there the error is in the prediction, not in its uncertainty. And the average
+interval is as wide as one shared by every pixel (\x1.72 against \x1.73). The calibrator does not
+transfer across rigs: fitted on nuScenes and applied to Waymo, 90\% intervals hold 96\%.
+
+\begin{table}[t]
+\centering
+\caption{The error head, VGGT, 170 nuScenes scenes, each scored by modules fitted without it.
+Bound: mean $b_{0.9}$ in log space.}
+\label{tab:head}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+ & AUROC & 90\% coverage & bound & \multicolumn{2}{c}{failed after dropping} \\
+\cmidrule(lr){5-6}
+ & & & & 20\% & 50\% \\
+\midrule
+calibrator (the module without a head) & 0.710 & 89.9\% & 0.504 & 22.6\% & 15.3\% \\
+head on the pixel's own inputs, no tokens & 0.769 & 88.5\% & 0.473 & 21.7\% & 10.3\% \\
+head on VGGT's tokens & \textbf{0.830} & 89.0\% & 0.453 & \textbf{18.9\%} & \textbf{7.2\%} \\
+oracle: drop the largest true errors & & & & 9.8\% & 0.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{The error head finds the failures VGGT's confidence misses.} Table~\ref{tab:head}. The
+gain holds on both halves (0.830 and 0.831) and on 167 of the 170 scenes. By day AUROC goes from
+0.67 to 0.85, at night from 0.71 to 0.79, on CAM\_BACK from 0.74 to 0.84 and on moving objects
+from 0.63 to 0.75 (their 90\% coverage from 82.7\% to 86.0\%). The mean 90\% bound is 10.1\%
+smaller at 89.0\% coverage. The head narrows easy pixels' intervals and widens hard ones', so the
+mean interval factor barely moves (\x1.70 against \x1.72). Beyond 40\,m, 90\% intervals still hold
+only 69\% (67\%). About half the gain needs no tokens, and giving the head the camera as an input
+adds nothing (0.829). Trained on 1/8, 1/4 and 1/2 of its training scenes, the head reaches AUROC
+0.807, 0.811 and 0.821, against 0.830 with all 51: about +0.01 per doubling.
+
+\paragraph{The shipped module.} The released head is trained on 102 scenes, stopped on 17 and
+calibrated on the remaining 51. On the 17 stopping scenes, which no calibrator saw, it reaches AUROC
+0.852, against 0.824 for the half-trained heads on the same pixels and 0.704 for the calibrator, at
+88.7\% coverage. This is slightly optimistic, as the head chose its epoch on these scenes. Loaded
+from disk and applied clip by clip, the module gives 99.9998\% of these scenes' LiDAR pixels the
+evaluation's 90\% bound.
+
+\paragraph{Across rigs.} Applied to Waymo with nothing refitted, the two nuScenes heads still rank
+pixels (AUROC 0.837 and 0.844), but their intervals hold 95--96\% instead of 90\% (calibration
+error 0.15--0.20). With the calibrator refitted on half of Waymo's segments and scored on the other
+half, they reach 0.840 and 0.842, against 0.818 for Waymo's own calibrator, at 89.1--89.4\%
+coverage and calibration error 0.005, though no narrower. That beats a head trained on Waymo's own
+segments (0.832, with 15 training segments per half). The head without tokens does not carry over
+(0.788). So the module needs one head per backbone and one calibrator per rig.
+
+\begin{table}[t]
+\centering
+\caption{Against published uncertainty methods: VGGT, focal-corrected, nuScenes, held-out scenes,
+the first training run of each head. Last column: failed share of the kept pixels after dropping
+the 50\% least trusted.}
+\label{tab:baselines}
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+ & AUROC & moving & night & rain & 40--80\,m & drop 50\% \\
+\midrule
+VGGT's confidence & 0.657 & 0.624 & 0.672 & 0.664 & 0.649 & 17.5\% \\
+calibrator & 0.709 & 0.630 & 0.708 & 0.705 & 0.673 & 15.3\% \\
+Trust3R + calibrator & 0.824 & 0.744 & 0.782 & 0.793 & 0.772 & 7.5\% \\
+error head + calibrator & \textbf{0.830} & \textbf{0.748} & \textbf{0.790} & \textbf{0.803} & \textbf{0.784} & \textbf{7.2\%} \\
+\midrule
+\multicolumn{7}{l}{\emph{on ReVar3R's 34 scenes:}} \\
+calibrator & 0.709 & 0.633 & 0.710 & 0.682 & 0.665 & 15.1\% \\
+ReVar3R, view-order spread & 0.677 & 0.722 & 0.633 & 0.607 & 0.605 & 17.2\% \\
+ReVar3R, photometric spread & 0.726 & 0.732 & 0.701 & 0.684 & 0.591 & 14.2\% \\
+ReVar3R-EQ & 0.688 & 0.699 & 0.681 & 0.670 & 0.583 & 16.7\% \\
+Trust3R + calibrator & 0.824 & 0.749 & 0.770 & 0.771 & 0.783 & 7.2\% \\
+error head + calibrator & \textbf{0.832} & \textbf{0.763} & \textbf{0.782} & \textbf{0.779} & \textbf{0.788} & \textbf{7.1\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Against published methods.} Each method is adapted to depth on VGGT and scored on
+scenes it was not fitted on (Table~\ref{tab:baselines}).
+\begin{itemize}
+  \item \emph{Trust3R}~\citep{zhu2026trust3r} is the error head's network with Trust3R's output (a
+  Normal-Inverse-Gamma prior), its loss, its evidence weight and its default score (the epistemic
+  variance), through the same calibrator. Trust3R's depth correction is left out, since the
+  benchmark scores VGGT's own depth, and it trains with this repository's protocol rather than the
+  paper's optimiser settings.
+  \item \emph{ReVar3R}~\citep{mahdi2026revar3r}: VGGT runs four more times with a different first
+  view and four more with photometric jitter, and each pixel gets the spread of its depth.
+  ReVar3R-EQ fuses both spreads with VGGT's confidence. At 8 extra passes per clip it ran on every
+  fifth scene: 34 nuScenes scenes and 10 Waymo segments.
+  \item \emph{RobustVGGT}~\citep{han2025robustvggt} scores images, not pixels: by the similarity of
+  their last-layer features to the first view's. Its attention score, which needs another pass, is
+  left out.
+\end{itemize}
+Both heads were trained three times (seeds 0--2). On nuScenes the error head leads Trust3R in every
+run on every slice: overall 0.832 against 0.825 on average, its worst run (0.830) above Trust3R's
+best (0.826). Resampling whole scenes within each run, the overall lead is 0.005 to 0.009 with every
+95\% interval above zero, and the same holds at night, in rain, on CAM\_BACK and at 40--80\,m. On
+moving objects the lead averages 0.016, but in the first run its interval includes zero. On Waymo
+(six pairs: two halves, three runs) the head leads overall in five, four beyond the interval (0.839
+against 0.833 on average). The gain over the calibrator comes from reading VGGT's tokens at each
+pixel and calibrating per rig; which of the two losses trains the head matters little. Both heads'
+intervals are equally well calibrated (89.05\% and 88.85\% coverage on average). ReVar3R's
+photometric spread ranks failures better than VGGT's confidence, most of all on moving objects, but
+stays 0.1 below the head at 8 times the compute. As a filter for depth, RobustVGGT does not help:
+dropping the 20\% of images it trusts least leaves 26.2\% of pixels failed, against 23.4\% by VGGT's
+mean confidence and 22.6\% by the head's mean bound (27.8\% keeping all). At its threshold it rejects
+44\% of nuScenes images, whose pixels fail about as often as the kept ones', because a rig's cameras
+see different things. It does find the images VGGT turns off the rig (night AUROC 0.87 against 0.71
+for VGGT's confidence), and its raw similarity, ranked per camera, became the module's third check.
+
+\begin{table}[t]
+\centering
+\caption{Downstream: failed share of the kept pixels after dropping the 20\% least trusted.}
+\label{tab:downstream}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{2}{c}{VGGT} & \multicolumn{2}{c}{Pi3X} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+ & nuScenes & Waymo & nuScenes & Waymo \\
+\midrule
+as is, keep all & 34.4\% & 15.7\% & 33.6\% & 9.2\% \\
+as is, drop by the backbone's confidence & 32.2\% & 10.3\% & 28.2\% & 3.2\% \\
+focal-corrected, keep all & 27.8\% & 12.9\% & 21.3\% & 9.0\% \\
+focal-corrected, drop by the backbone's confidence & 25.3\% & 7.4\% & 13.4\% & 3.2\% \\
+focal-corrected, drop by the calibrator & 22.6\% & 7.3\% & 14.1\% & 3.2\% \\
+focal-corrected, drop by the error head & \textbf{18.9\%} & -- & -- & -- \\
+focal-corrected, drop whole images by mean confidence & 23.5\% & 9.5\% & 18.7\% & 8.7\% \\
+oracle: drop the largest true errors & 9.8\% & 0.0\% & 2.4\% & 0.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Downstream filtering.} A stack would drop the pixels it trusts least and use the rest
+(Table~\ref{tab:downstream}); dropping at random leaves the failure rate where keeping all has it.
+For VGGT on nuScenes, the correction, calibrator and head take the kept pixels from 32.2\% failed
+(VGGT's own confidence) to 18.9\%. Where one lens is shared (Waymo) or the backbone's confidence
+already ranks well (Pi3X), the calibrator adds nothing over the backbone's confidence, and the gain
+is the correction's. The oracle row is what a better score could still buy.
+
+\begin{table}[t]
+\centering
+\caption{Per-image flags on held-out scenes: failed share of LiDAR pixels in flagged images and in
+the rest. VGGT with all three checks, Pi3X with confidence and rig.}
+\label{tab:flags}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+ & images flagged & failed, flagged & failed, the rest & failed, all \\
+\midrule
+VGGT, nuScenes & 22.4\% (night 40.4\%) & 42.0\% & 23.3\% & 27.8\% \\
+VGGT, Waymo & 17.0\% (night 33.7\%) & 28.0\% & 9.8\% & 12.9\% \\
+Pi3X, nuScenes & 10.8\% (night 18.2\%) & 34.1\% & 19.8\% & 21.3\% \\
+Pi3X, Waymo & 12.0\% (night 14.2\%) & 11.0\% & 8.8\% & 9.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Per-image flags.} Table~\ref{tab:flags}. For VGGT the flags pick out the night images
+it misreads: dropping them leaves 23.3\% failed on nuScenes, close to dropping 20\% of pixels by the
+calibrator. For Pi3X, flagged images are worse only at night; by day they are better than the rest,
+so a fixed share of least-confident images is the wrong rule for Pi3X.
+
+\begin{table}[t]
+\centering
+\caption{Stress tests: one camera image corrupted in each of 68 held-out nuScenes clips. Numbers
+are for the corrupted image. Flagged: by confidence or rig alone, and with the similarity check.}
+\label{tab:stress}
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+fault & failed & \multicolumn{2}{c}{90\% coverage} & bound & \multicolumn{2}{c}{flagged} \\
+\cmidrule(lr){3-4}\cmidrule(lr){6-7}
+ & & head & calibrator & head & conf./rig & + similarity \\
+\midrule
+none (clean) & 27.2\% & 90.1\% & 90.8\% & 0.457 & 23.5\% & 29.4\% \\
+noise & 41.8\% & 84.3\% & 85.6\% & 0.546 & 48.5\% & 55.9\% \\
+blur & 53.7\% & 78.8\% & 72.7\% & 0.773 & 64.7\% & 73.5\% \\
+black frame & 99.3\% & 4.7\% & 2.9\% & 1.506 & 100\% & 100\% \\
+outlier view & 63.7\% & 55.7\% & 64.5\% & 0.504 & 75.0\% & 95.6\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Stress tests.} One camera image is corrupted in each of 68 clips, two from each of 34
+nuScenes scenes (half at night), in five ways: Gaussian noise and blur at ImageNet-C's middle
+severity~\citep{hendrycks2019benchmarking}, a black frame, an outlier view (the same camera's image
+from another scene of the same light) or the image left out (Table~\ref{tab:stress}). The first
+image, where VGGT sets the world frame, is never corrupted. Noise and blur lower VGGT's confidence,
+and the head widens its intervals, though by less than the error grows: coverage falls to 84\% and
+79\%. A black frame is flagged every time. An outlier view gets past the intervals: VGGT is about
+as confident on the wrong image as on the right one, and so is the head (Figure~\ref{fig:outlier}).
+Its intervals barely widen, 64\% of the depth fails and the module's mean bound finds the outlier at
+chance (AUROC 0.50). The similarity check finds outliers with AUROC 0.96 and, with the other checks,
+flags 96\% of them, while flagging 29\% of the other images in those clips (28\% before). RobustVGGT's
+feature score ranks them slightly better (AUROC 0.97), but its min-max rule across the clip would
+also reject 51\% of the clean images. With one camera dropped, the other cameras' failure rate moves
+from 28.3\% to 28.7\%, so the module runs on a clip missing a camera.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/outlier.png}
+\caption{A held-out nuScenes clip with its front-left image replaced by the same camera's image
+from another scene. Under each image is the module's 90\% interval (darker: trust it less); orange
+dots are LiDAR returns where VGGT's depth is off by 1.25\x{} or more. The swapped image keeps narrow
+intervals while its depth fails almost everywhere; only the similarity check flags it (red frame).
+Camera images: nuScenes (Motional), CC BY-NC-SA 4.0.}
+\label{fig:outlier}
+\end{figure}
+
+\FloatBarrier
+\section{Against the project's goals}
+\label{sec:goals}
+
+The project set four success criteria at the start. Table~\ref{tab:goals} records how each came out.
+
+\begin{table}[t]
+\centering
+\caption{The project's success criteria and what was reached.}
+\label{tab:goals}
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.50\linewidth}>{\raggedright\arraybackslash}p{0.14\linewidth}}
+\toprule
+Criterion & Result & Status \\
+\midrule
+Calibration error clearly below the built-in confidence on both datasets &
+Within slices, yes: e.g.\ 0.135\,$\to$\,0.051 at 20--40\,m (nuScenes), 0.143\,$\to$\,0.075 beyond
+40\,m (Waymo); overall 0.008--0.010 for the module. Only per rig: across rigs intervals over-cover. &
+Met per rig \\
+Failure-detection AUROC above every baseline on moving objects and bad weather &
+nuScenes: ahead of all three on moving objects, night and rain in every run, narrowly over Trust3R
+(moving objects: interval includes zero in one run of three). Waymo: ahead overall in 5 of 6 pairs,
+on moving objects in 4 of 6; rain barely tested (one segment). &
+Met on nuScenes, mostly on Waymo \\
+A measurable gain in depth or pose accuracy after filtering &
+Dropping 20\%: 18.9\% failed against 25.3\% by VGGT's confidence (nuScenes); flagged images fail
+42.0\% against 23.3\% for the rest. &
+Met \\
+Public repository, one-command demo, Hugging Face Space, technical report &
+All four, Section~\ref{sec:availability}. &
+Met \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations}
+
+\begin{itemize}
+  \item The calibrator needs LiDAR from each rig; across rigs it does not hold. The head transfers
+  to Waymo, one other rig with one shared lens; heads trained on several rigs are untested.
+  \item The module needs one metric scale per clip, here from LiDAR. A scale from another source has
+  other errors, which the intervals were not fitted on. Without one, the depth is relative.
+  \item Intervals are fitted on LiDAR between 1 and 80\,m; sky and farther surfaces get intervals
+  nothing has checked. Sparse LiDAR is wrong at object edges and on see-through surfaces.
+  \item The CAM\_BACK finding rests on one wide-angle camera on one rig. nuScenes night and rain are
+  Singapore only, and Waymo's validation split has one rain segment.
+  \item The pose check covers one moment per clip; whether the night orientation errors corrupt
+  ego-motion across moments is untested.
+  \item The error head is trained for VGGT only. The shipped head is one training run; three runs
+  of the half-trained heads move AUROC by up to 0.003 overall and 0.02 on moving objects.
+  \item The baselines are adaptations: Trust3R without its depth correction and with this
+  repository's training protocol, ReVar3R on a fifth of the scenes, RobustVGGT without its
+  attention score.
+  \item The stress tests corrupt one camera at a time, at one severity, on nuScenes only; 4\% of
+  outlier views escape the flag, and a fault in the first image, the similarity reference, is
+  untested. The flag thresholds were set by hand.
+  \item The downstream test scores the depth a stack keeps, not what dropping pixels does to
+  planning. This is a research artefact, not for operating a vehicle.
+\end{itemize}
+
+\section{Conclusion}
+
+On driving data, the confidence of feed-forward 3D models is useful but not to be taken at face
+value. It cannot express errors shared by a whole camera, such as a misread wide-angle lens. It
+says nothing about VGGT turning cameras around at night. Its intervals are no sharper than a
+constant. A frozen backbone can still be made trustworthy enough to filter: correcting each
+camera's focal length, calibrating per rig, and reading the backbone's own tokens with a small head
+raise failure detection from 0.66 to 0.83 AUROC at the claimed coverage, and three per-image checks
+catch the failures intervals cannot, from cameras turned on the rig to images of the wrong place.
+
+\section{Code, model and data availability}
+\label{sec:availability}
+
+\begin{itemize}
+  \item Code (MIT), with the script and configuration behind every number, and the
+  \texttt{drivetrust3d} command, which runs the module on a nuScenes keyframe or on one's own
+  images:\\\url{https://github.com/tathya7/drivetrust3d}
+  \item The fitted nuScenes module (CC BY-NC-SA 4.0, as it was fitted on nuScenes):\\
+  \url{https://huggingface.co/tathyab/drivetrust3d}
+  \item A browser demo running VGGT and the module on nuScenes examples and uploaded images:\\
+  \url{https://huggingface.co/spaces/tathyab/drivetrust3d}
+\end{itemize} VGGT-1B and Pi3X weights are CC BY-NC 4.0 and
+downloaded separately. nuScenes is used under its terms of use (CC BY-NC-SA 4.0) and Waymo under
+the Waymo Dataset License Agreement for Non-Commercial Use. No dataset is redistributed; the
+camera images in Figure~\ref{fig:outlier} are from nuScenes, which does not endorse this work.
+
+\appendix
+\section{Denser ground truth}
+
+One LiDAR sweep leaves most pixels empty. Adding the static surfaces of the sweeps from about a
+second before and after gives 3.6\x{} as many scored pixels on nuScenes and 2.2\x{} on Waymo
+(VGGT only). Points in moving boxes, returns from the ego car, and surfaces the current sweep shows
+to be hidden are dropped. nuScenes sweeps are first registered to the current one by point-to-plane
+ICP, since its ego poses have no height. Depth from the neighbouring sweeps alone disagrees with
+the current sweep by 1.25\x{} or more on 3.0\% (nuScenes, 30 day clips) and 1.5\% (Waymo, 30 clips)
+of the pixels where both exist, a tenth of VGGT's failure rate. The findings hold on it: CAM\_BACK
+AUROC 0.52 (0.53 with one sweep), coverage beyond 40\,m 66\% (68\%) and on moving objects 80\%
+(83\%) on nuScenes; on Waymo, AUROC 0.78, unchanged.
+
+\section{What was checked}
+
+LiDAR projection was checked by overlay and, on Waymo, against Waymo's own rolling-shutter
+projection (1.4--1.8\,px median at 1920\,px wide). The Pi3X wrapper's preprocessing is
+pixel-identical to $\pi^3$'s own loader, and its depth on a Mac GPU matches CPU to $10^{-6}$. Adding
+the second backbone changed no VGGT number. Beyond 40\,m, many of Pi3X's most confident ``failures''
+are LiDAR returns seen past the edge of a nearer object, which the higher-mounted LiDAR sees and the
+camera cannot; at night, 53\% of Pi3X's most confident tenth of far pixels have a return at least
+20\% nearer within 4\,px, against 10\% of its least confident tenth. The fitted module, applied clip
+by clip from disk, reproduces the evaluation's bounds on 100\% of the held-out LiDAR pixels of the
+four benchmarks (141M) and its per-image checks reproduce the scoring scripts'.
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\end{document}

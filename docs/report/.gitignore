@@ -1,0 +1,3 @@
+# nuScenes camera images never go in the repository: the figure and the PDF that holds it.
+figures/outlier.png
+*.pdf

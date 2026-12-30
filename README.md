@@ -941,6 +941,7 @@ drivetrust3d/
 scripts/        command-line entry points
 demo/space/     the Hugging Face Space (ZeroGPU): the app and the script that makes its nuScenes examples
 docs/figures/   figures shown in this README
+docs/report/    the technical report (LaTeX); its nuScenes figure and the PDF are built locally, never kept here
 notebooks/      Kaggle runner for GPU extraction
 tests/          unit tests on a synthetic nuScenes fixture
 ```
