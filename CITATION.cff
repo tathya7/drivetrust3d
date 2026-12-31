@@ -5,8 +5,8 @@ type: software
 authors:
   - given-names: Tathya
     family-names: Bhatt
-version: 1.0.0
-date-released: 2026-12-29
+version: 1.1.0
+date-released: 2026-12-30
 license: MIT
 repository-code: "https://github.com/tathya7/drivetrust3d"
 abstract: >-

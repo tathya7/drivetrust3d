@@ -5,15 +5,16 @@ poses in one pass, and each pixel comes with a confidence. DriveTrust3D measures
 confidence can be trusted on driving data, checked against LiDAR on nuScenes and Waymo, and adds
 a plug-in uncertainty module that tells a driving stack which pixels, poses and views to trust.
 
-> Status: v1.0.0, released 2026-12-29. It holds the benchmark (tagged `v0.1`: two frozen backbones,
+> Status: v1.1.0, released 2026-12-30. It holds the benchmark (tagged `v0.1`: two frozen backbones,
 > VGGT-1B and Pi3X, on 170 nuScenes scenes and 50 Waymo segments) and the uncertainty module on
 > top of it: a focal-length correction, a per-rig pixel calibrator, an error head on VGGT's own
 > features and per-image checks, applied to a clip by one entry point. The module is compared with
 > three published uncertainty methods and tested under one corrupted camera and as a filter. The
-> `drivetrust3d` command runs it on a clip; try it in the browser:
+> `drivetrust3d` command runs it on a clip, and since v1.1 rescales it to a new rig from a few
+> clips of that rig's LiDAR; try it in the browser:
 > [huggingface.co/spaces/tathyab/drivetrust3d](https://huggingface.co/spaces/tathyab/drivetrust3d).
 > The technical report's source is in `docs/report/`; its PDF is attached to the
-> [v1.0.0 release](https://github.com/tathya7/drivetrust3d/releases/tag/v1.0.0).
+> [v1.1.0 release](https://github.com/tathya7/drivetrust3d/releases/tag/v1.1.0).
 
 ## The uncertainty module
 
